@@ -36,8 +36,9 @@ from qobuz_proxy.playback import (
     StateReporter,
     VolumeCommandHandler,
 )
-from qobuz_proxy.backends import AudioBackend, BackendFactory, PlaybackState
-from qobuz_proxy.playback.state_reporter import PlaybackStateReport
+from qobuz_proxy.backends import AudioBackend, BackendFactory, BackendNotFoundError, PlaybackState
+from qobuz_proxy.playback.play_reporter import PlayReporter
+from qobuz_proxy.playback.state_reporter import PlaybackStateReport, wire_playing_state
 from qobuz_proxy.backends.dlna import AudioProxyServer, DLNABackend, MetadataServiceURLProvider
 
 logger = logging.getLogger(__name__)
@@ -79,6 +80,11 @@ class Speaker:
 
         # Effective quality (may differ from config when AUTO_QUALITY is resolved)
         self._effective_quality: int = config.max_quality
+        # Where the effective quality came from: "manual", "auto" (detected from
+        # the device), or "auto_fallback" (device never said — conservative CD)
+        self._quality_source: str = (
+            "manual" if config.max_quality != AUTO_QUALITY else "auto_fallback"
+        )
 
         # Component slots — populated during start()
         self._discovery: Optional[DiscoveryService] = None
@@ -129,11 +135,21 @@ class Speaker:
                 "album": meta.get("album", ""),
                 "album_art_url": meta.get("artwork_url", ""),
                 "quality": meta.get("quality_name", ""),
-                "volume": self._player._volume,
             }
+            # With fixed volume the proxy never touches or tracks the output
+            # level, so the cached value is just the initial default — omit it.
+            if not self._config.fixed_volume:
+                now_playing["volume"] = self._player._volume
 
         # Build config section
-        config_dict: dict = {"max_quality": self._effective_quality}
+        config_dict: dict = {
+            "max_quality": (
+                "auto" if self._config.max_quality == AUTO_QUALITY else self._config.max_quality
+            ),
+            "effective_quality": self._effective_quality,
+            "quality_source": self._quality_source,
+            "device_type": self._config.device_type,
+        }
         if self._config.backend_type == "dlna":
             config_dict["dlna_ip"] = self._config.dlna_ip
             config_dict["dlna_port"] = self._config.dlna_port
@@ -142,6 +158,7 @@ class Speaker:
         elif self._config.backend_type == "local":
             config_dict["audio_device"] = self._config.audio_device
             config_dict["buffer_size"] = self._config.audio_buffer_size
+            config_dict["fixed_volume"] = self._config.audio_fixed_volume
 
         return {
             "id": slugify_name(self._config.name),
@@ -168,6 +185,7 @@ class Speaker:
             device=DeviceConfig(
                 name=self._config.name,
                 uuid=self._config.uuid,
+                device_type=self._config.device_type,
             ),
             backend=BackendConfig(
                 type=self._config.backend_type,
@@ -181,6 +199,7 @@ class Speaker:
                 local=LocalConfig(
                     device=self._config.audio_device,
                     buffer_size=self._config.audio_buffer_size,
+                    fixed_volume=self._config.audio_fixed_volume,
                 ),
             ),
             server=ServerConfig(
@@ -223,12 +242,23 @@ class Speaker:
                             7: "Hi-Res (24/96)",
                             27: "Hi-Res (24/192)",
                         }
-                        logger.info(
-                            f"[{self.name}] Auto-detected max quality: "
-                            f"{quality_names.get(self._effective_quality, self._effective_quality)}"
-                        )
+                        if backend.quality_detection_confirmed:
+                            self._quality_source = "auto"
+                            logger.info(
+                                f"[{self.name}] Auto-detected max quality: "
+                                f"{quality_names.get(self._effective_quality, self._effective_quality)}"
+                            )
+                        else:
+                            self._quality_source = "auto_fallback"
+                            logger.info(
+                                f"[{self.name}] Device did not report its supported "
+                                f"formats; using conservative quality: "
+                                f"{quality_names.get(self._effective_quality, self._effective_quality)}. "
+                                f"Set max_quality manually if the device supports hi-res."
+                            )
                     else:
                         self._effective_quality = AUTO_FALLBACK_QUALITY
+                        self._quality_source = "auto_fallback"
                         logger.info(
                             f"[{self.name}] Capability discovery unavailable, "
                             f"using fallback quality: CD (FLAC 16/44)"
@@ -236,6 +266,7 @@ class Speaker:
                 else:
                     # Local backend: default to Hi-Res 192k
                     self._effective_quality = 27
+                    self._quality_source = "auto"
                     logger.info(f"[{self.name}] Local backend, using max quality: Hi-Res (24/192)")
 
             # 4. Create metadata service
@@ -268,9 +299,17 @@ class Speaker:
                 queue=self._queue,
                 metadata_service=self._metadata_service,
                 backend=backend,
+                play_reporter=PlayReporter(self._api_client),
             )
             if isinstance(backend, DLNABackend):
                 self._player.set_fixed_volume_mode(self._config.dlna_fixed_volume)
+                self._player.set_playback_permission_check(backend.can_apply_remote_state)
+                backend.on_external_playback(self._on_external_playback)
+            elif self._config.fixed_volume:
+                # Local output at full scale: volume is set on the DAC or amp,
+                # and digital attenuation would only cost resolution.
+                self._player.set_fixed_volume_mode(True)
+                await backend.set_volume(100)
 
             # 7. Create and start discovery service
             logger.debug(f"[{self.name}] Starting discovery service...")
@@ -286,10 +325,17 @@ class Speaker:
 
             self._is_running = True
             logger.info(
-                f"[{self.name}] Ready — device '{self._config.name}' "
-                f"is now visible in Qobuz app"
+                f"[{self.name}] Ready — device '{self._config.name}' is now visible in Qobuz app"
             )
             return True
+
+        except BackendNotFoundError as e:
+            # The renderer being offline is an expected state (e.g. a speaker
+            # that is powered off); the app retries with backoff. Log at info
+            # so an offline speaker does not spam the logs with a traceback.
+            logger.info(f"[{self.name}] Backend unavailable: {e}")
+            await self.stop()
+            return False
 
         except Exception as e:
             logger.error(f"[{self.name}] Failed to start: {e}", exc_info=True)
@@ -310,6 +356,9 @@ class Speaker:
         """
         logger.info(f"[{self.name}] Stopping speaker...")
         self._is_running = False
+
+        if self._playback_handler:
+            self._playback_handler.note_disconnected()
 
         # 1. Stop state reporter
         if self._state_reporter:
@@ -368,6 +417,15 @@ class Speaker:
         logger.info(f"[{self.name}] Qobuz app connected, setting up WebSocket...")
         asyncio.create_task(self._setup_websocket(tokens))
 
+    async def _on_external_playback(self) -> None:
+        """Release cloud ownership before ending the old Qobuz listening session."""
+        if self._discovery:
+            self._discovery.clear_session()
+        if self._ws_manager:
+            self._ws_manager.release_external_playback()
+        if self._player:
+            await self._player.release_external_playback()
+
     async def _setup_websocket(self, tokens: ConnectTokens) -> None:
         """Set up (or refresh) the WebSocket connection after receiving tokens."""
         assert self._queue is not None
@@ -375,9 +433,18 @@ class Speaker:
 
         async with self._ws_setup_lock:
             try:
+                if isinstance(self._backend, DLNABackend):
+                    await self._backend.check_external_playback()
+                    self._backend.prepare_for_selection()
+                if self._discovery:
+                    # The source check above may have just released the old
+                    # session. This request is a new, explicit selection.
+                    self._discovery.set_session(tokens)
                 if self._ws_manager is not None:
-                    # Already connected — just refresh the tokens
-                    self._ws_manager.set_tokens(tokens)
+                    # A discovery connect is an explicit selection, even when
+                    # the same speaker already has an idle WebSocket.
+                    self._ws_manager.set_tokens(tokens, activate=True)
+                    await self._ws_manager.start()
                     logger.info(f"[{self.name}] Refreshed WebSocket tokens from Qobuz app")
                     self._ws_connected_event.set()
                     return
@@ -387,7 +454,8 @@ class Speaker:
 
                 # Create WebSocket manager
                 self._ws_manager = WsManager(config=component_config)
-                self._ws_manager.set_tokens(tokens)
+                self._ws_manager.set_tokens(tokens, activate=True)
+                self._ws_manager.set_token_refresher(self._api_client.get_ws_token)
                 self._ws_manager.set_max_audio_quality(self._effective_quality)
 
                 # Create handlers
@@ -395,13 +463,25 @@ class Speaker:
                 self._playback_handler = PlaybackCommandHandler(
                     self._player,
                     on_quality_change=self._on_quality_change,
+                    speaker_name=self.name,
                 )
+                # Commands require activation confirmed on the current connection.
+                self._ws_manager.on_connected(self._playback_handler.note_connected)
+                self._ws_manager.on_disconnected(self._playback_handler.note_disconnected)
                 self._volume_handler = VolumeCommandHandler(self._player)
 
                 # Wire next-track callbacks for auto-advance
                 self._player.set_next_track_callbacks(
                     get_callback=self._playback_handler.get_next_track_info,
                     clear_callback=self._playback_handler.clear_next_track_info,
+                )
+                self._player.set_next_track_request_callback(self._ws_manager.request_next_track)
+
+                # Re-arm gapless when the app changes the next queue item mid-track
+                # (e.g. "play next" insertions), otherwise the stale armed track
+                # plays and the inserted track is skipped.
+                self._playback_handler.set_on_next_track_changed(
+                    self._player.on_next_track_info_changed
                 )
 
                 # Register all message-type handlers
@@ -416,9 +496,7 @@ class Speaker:
                 for msg_type in self._playback_handler.get_message_types():
                     self._ws_manager.register_handler(
                         msg_type,
-                        lambda mt, msg, h=self._playback_handler: asyncio.create_task(
-                            h.handle_message(mt, msg)
-                        ),
+                        self._playback_handler.dispatch_message,
                     )
 
                 for msg_type in self._volume_handler.get_message_types():
@@ -508,11 +586,7 @@ class Speaker:
         if not self._ws_manager:
             return
 
-        playing_state = report.playing_state
-        if playing_state == PlaybackState.LOADING:
-            playing_state = PlaybackState.STOPPED
-        elif playing_state == PlaybackState.ERROR:
-            playing_state = PlaybackState.STOPPED
+        playing_state = wire_playing_state(report.playing_state)
 
         await self._ws_manager.send_state_update(
             playing_state=int(playing_state),

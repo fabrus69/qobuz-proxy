@@ -21,6 +21,14 @@ QOBUZ_QUALITY_CD = 6
 QOBUZ_QUALITY_96K = 7
 QOBUZ_QUALITY_192K = 27
 
+# MIME types that indicate FLAC support. Devices are inconsistent: the DLNA
+# registered type is "audio/flac", but GStreamer-based renderers (e.g.
+# gmediarender) and many others advertise the older "audio/x-flac".
+FLAC_MIME_TYPES = frozenset({"audio/flac", "audio/x-flac"})
+
+# MIME types that indicate MP3 support.
+MP3_MIME_TYPES = frozenset({"audio/mpeg", "audio/mp3", "audio/x-mp3"})
+
 
 @dataclass(frozen=True)
 class DlnaProtocolInfoEntry:
@@ -48,6 +56,10 @@ class DLNACapabilities:
     supports_mp3: bool = True  # Assume baseline MP3 support
     max_sample_rate: int = 44100
     max_bit_depth: int = 16
+    # True when a FLAC entry carried explicit rate/depth info (DLNA profile or
+    # parameter tokens). False means max_sample_rate/max_bit_depth are just our
+    # conservative defaults — the device never said what it supports.
+    format_info_confirmed: bool = False
 
     @property
     def max_quality(self) -> int:
@@ -61,7 +73,14 @@ class DLNACapabilities:
         return QOBUZ_QUALITY_CD
 
     def by_mime(self, mime: str) -> list[DlnaProtocolInfoEntry]:
-        """Get all entries matching a mime type."""
+        """Get all entries matching a mime type.
+
+        FLAC MIME types are treated as interchangeable so that a request for
+        "audio/flac" still matches a device that only advertises "audio/x-flac".
+        """
+        mime = mime.lower()
+        if mime in FLAC_MIME_TYPES:
+            return [e for e in self.entries if e.mime in FLAC_MIME_TYPES]
         return [e for e in self.entries if e.mime == mime]
 
     def best_entry_for_media(
@@ -157,18 +176,48 @@ def parse_protocol_info_sink(sink: str) -> DLNACapabilities:
         caps.entries.append(entry)
 
         # Update capability flags
-        if mime == "audio/flac":
+        if mime in FLAC_MIME_TYPES:
             caps.supports_flac = True
             caps.max_sample_rate = max(caps.max_sample_rate, sr or 44100)
             caps.max_bit_depth = max(caps.max_bit_depth, bd or 16)
-        elif mime == "audio/mpeg":
+            if sr or bd:
+                caps.format_info_confirmed = True
+        elif mime in MP3_MIME_TYPES:
             caps.supports_mp3 = True
+
+    # Log the audio formats we actually recognized, so capability-detection
+    # issues (e.g. a FLAC device advertised under an unexpected MIME type) are
+    # diagnosable from the logs without needing the full raw Sink string.
+    audio_entries = [
+        e
+        for e in caps.entries
+        if e.mime.startswith("audio/") or e.mime in FLAC_MIME_TYPES | MP3_MIME_TYPES
+    ]
+    if audio_entries:
+        formats = ", ".join(
+            f"{e.mime}"
+            + (f"@{e.sample_rate}Hz" if e.sample_rate else "")
+            + (f"/{e.bit_depth}bit" if e.bit_depth else "")
+            for e in audio_entries
+        )
+        logger.info(f"Discovered audio formats: {formats}")
+    else:
+        logger.warning(
+            "No audio/* formats found in GetProtocolInfo Sink "
+            f"({len(caps.entries)} total entries); defaulting to MP3"
+        )
 
     logger.info(
         f"Parsed capabilities: FLAC={caps.supports_flac}, "
         f"max_sr={caps.max_sample_rate}Hz, max_bd={caps.max_bit_depth}bit, "
-        f"quality={caps.max_quality}"
+        f"quality={caps.max_quality}, confirmed={caps.format_info_confirmed}"
     )
+    if caps.supports_flac and not caps.format_info_confirmed:
+        logger.info(
+            "Device advertises FLAC but does not report supported sample rates "
+            "or bit depths; assuming CD quality (16/44). Set max_quality "
+            "manually if the device supports hi-res."
+        )
     return caps
 
 
@@ -218,7 +267,7 @@ def _try_int(v: Optional[str]) -> Optional[int]:
 
 
 def build_protocol_info(
-    caps: DLNACapabilities,
+    caps: Optional[DLNACapabilities],
     mime: str,
     sr: Optional[int] = None,
     bd: Optional[int] = None,
@@ -227,7 +276,7 @@ def build_protocol_info(
     Build res@protocolInfo string matching device capabilities.
 
     Args:
-        caps: Device capabilities
+        caps: Device capabilities, or None when discovery failed
         mime: MIME type (e.g., "audio/flac")
         sr: Sample rate in Hz
         bd: Bit depth
@@ -235,14 +284,20 @@ def build_protocol_info(
     Returns:
         Protocol info string for DIDL-Lite res element
     """
-    entry = caps.best_entry_for_media(mime, sr, bd)
+    entry = caps.best_entry_for_media(mime, sr, bd) if caps else None
     if entry:
-        # Re-emit exact Sink entry for compatibility
+        # Re-emit exact Sink entry for compatibility. Some renderers advertise a
+        # bare "*" with no DLNA.ORG_OP: re-emitting that makes them treat our
+        # range-capable stream as live (no Pause/Seek), so declare byte-range
+        # support in that case.
         add_str = (
-            ";".join(f"{k}={v}" for k, v in entry.additional.items()) if entry.additional else "*"
+            ";".join(f"{k}={v}" for k, v in entry.additional.items())
+            if entry.additional
+            else "DLNA.ORG_OP=01"
         )
         return f"{entry.protocol}:{entry.network}:{entry.content_format}:{add_str}"
-    # Generic fallback
+    # Generic fallback. Declare byte-range support: without DLNA.ORG_OP some
+    # renderers treat the stream as live and reject Pause/Seek.
     return f"http-get:*:{mime}:DLNA.ORG_OP=01"
 
 

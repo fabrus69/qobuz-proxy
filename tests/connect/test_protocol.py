@@ -41,6 +41,22 @@ class TestProtocolCodec:
         assert id2 == 2
         assert id3 == 3
 
+    def test_envelope_msg_ids_are_consecutive(self, codec: ProtocolCodec) -> None:
+        """Consecutive payload encodes must produce consecutive envelope msgIds.
+
+        The server tolerates only small msgId gaps between messages on a
+        connection, so the batch messagesId must come from its own counter
+        instead of consuming envelope ids.
+        """
+        frame1 = codec.encode_volume_changed(50)
+        frame2 = codec.encode_volume_changed(51)
+
+        decoded1 = codec.decode_frame(frame1)
+        decoded2 = codec.decode_frame(frame2)
+
+        assert decoded1 is not None and decoded2 is not None
+        assert decoded2.msg_id == decoded1.msg_id + 1
+
 
 class TestEncoding:
     """Tests for message encoding."""
@@ -109,6 +125,28 @@ class TestEncoding:
         assert isinstance(frame, bytes)
         assert len(frame) > 0
         assert frame[0] == MessageType.PAYLOAD
+        decoded = codec.decode_frame(frame)
+        batch = codec.decode_qconnect_batch(decoded.payload)
+        join = batch.messages[0].rndrSrvrJoinSession
+        assert join.HasField("isActive")
+        assert join.isActive is False
+        assert join.reason == 2
+
+    def test_encode_join_session_device_type(
+        self, codec: ProtocolCodec, device_uuid: bytes
+    ) -> None:
+        """Device type defaults to SPEAKER and can be overridden."""
+        session_uuid = uuid.UUID("11111111-2222-3333-4444-555555555555").bytes
+        for kwargs, expected in (({}, 1), ({"device_type": 8}, 8)):
+            frame = codec.encode_join_session(
+                device_uuid=device_uuid,
+                friendly_name="Test Device",
+                session_uuid=session_uuid,
+                **kwargs,
+            )
+            decoded = codec.decode_frame(frame)
+            batch = codec.decode_qconnect_batch(decoded.payload)
+            assert batch.messages[0].rndrSrvrJoinSession.deviceInfo.type == expected
 
     def test_encode_join_session_with_quality(
         self, codec: ProtocolCodec, device_uuid: bytes
@@ -342,3 +380,15 @@ class TestMessageTypes:
         # Server -> Renderer messages
         assert QConnectMessageType.SRVR_RNDR_SET_STATE == 41
         assert QConnectMessageType.SRVR_RNDR_SET_VOLUME == 42
+
+
+class TestRendererNextAction:
+    def test_next_matches_official_client_wire_format(self, codec):
+        """Independent golden bytes: type 24, union field 24, action field 2 = NEXT (2).
+
+        Verified against play.qobuz.com/resources/8.2.0-b034/bundle.js.
+        A round-trip alone would miss incorrect field numbers in our schema.
+        """
+        decoded = codec.decode_frame(codec.encode_next_track())
+        batch = codec.decode_qconnect_batch(decoded.payload)
+        assert batch.messages[0].SerializeToString() == bytes.fromhex("08 18 c2 01 02 10 02")

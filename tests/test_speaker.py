@@ -343,6 +343,79 @@ class TestSpeakerLifecycle:
 
 
 class TestSpeakerWebSocket:
+    async def test_setup_websocket_wires_gapless_rearm_callback(self):
+        """Queue edits mid-track must re-arm gapless via the command handler callback."""
+        config = _make_speaker_config()
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="app-id")
+        speaker._queue = MagicMock()
+        player = MagicMock()
+        player.start = AsyncMock()
+        player.get_volume = AsyncMock(return_value=50)
+        player.on_next_track_info_changed = AsyncMock()
+        speaker._player = player
+
+        tokens = ConnectTokens(
+            session_id=str(uuid.uuid4()),
+            ws_token=JWTConnectToken(
+                jwt="jwt",
+                exp=9999999999,
+                endpoint="wss://test.qobuz.com/ws",
+            ),
+        )
+
+        with (
+            patch("qobuz_proxy.speaker.WsManager") as mock_ws_cls,
+            patch("qobuz_proxy.speaker.StateReporter") as mock_sr_cls,
+        ):
+            mock_ws = mock_ws_cls.return_value
+            mock_ws.start = AsyncMock()
+            mock_ws.send_volume_changed = AsyncMock()
+            mock_sr_cls.return_value.start = AsyncMock()
+
+            await speaker._setup_websocket(tokens)
+
+        assert speaker._playback_handler is not None
+        assert speaker._playback_handler._on_next_track_changed is player.on_next_track_info_changed
+        player.set_next_track_request_callback.assert_called_once_with(mock_ws.request_next_track)
+
+    async def test_setup_websocket_wires_connect_notice_to_playback_handler(self):
+        """The handler must invalidate commands on each connection change."""
+        config = _make_speaker_config()
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="app-id")
+        speaker._queue = MagicMock()
+        player = MagicMock()
+        player.start = AsyncMock()
+        player.get_volume = AsyncMock(return_value=50)
+        speaker._player = player
+
+        tokens = ConnectTokens(
+            session_id=str(uuid.uuid4()),
+            ws_token=JWTConnectToken(
+                jwt="jwt",
+                exp=9999999999,
+                endpoint="wss://test.qobuz.com/ws",
+            ),
+        )
+
+        with (
+            patch("qobuz_proxy.speaker.WsManager") as mock_ws_cls,
+            patch("qobuz_proxy.speaker.StateReporter") as mock_sr_cls,
+        ):
+            mock_ws = mock_ws_cls.return_value
+            mock_ws.start = AsyncMock()
+            mock_ws.send_volume_changed = AsyncMock()
+            mock_sr_cls.return_value.start = AsyncMock()
+
+            await speaker._setup_websocket(tokens)
+
+        assert speaker._playback_handler is not None
+        mock_ws.on_connected.assert_called_once_with(speaker._playback_handler.note_connected)
+        mock_ws.on_disconnected.assert_called_once_with(speaker._playback_handler.note_disconnected)
+        for msg_type in speaker._playback_handler.get_message_types():
+            mock_ws.register_handler.assert_any_call(
+                msg_type, speaker._playback_handler.dispatch_message
+            )
+
     async def test_setup_websocket_refreshes_existing_manager(self):
         """If ws_manager already exists, _setup_websocket should only refresh tokens."""
         config = _make_speaker_config()
@@ -359,12 +432,14 @@ class TestSpeakerWebSocket:
                 endpoint="wss://test.qobuz.com/ws",
             ),
         )
+        speaker._ws_manager.start = AsyncMock()
 
         with patch("qobuz_proxy.speaker.WsManager") as mock_ws_cls:
             await speaker._setup_websocket(tokens)
 
         # Should refresh tokens on existing manager, not create a new one
-        speaker._ws_manager.set_tokens.assert_called_once_with(tokens)
+        speaker._ws_manager.set_tokens.assert_called_once_with(tokens, activate=True)
+        speaker._ws_manager.start.assert_awaited_once()
         mock_ws_cls.assert_not_called()
         assert speaker._ws_connected_event.is_set() is True
 
@@ -428,7 +503,9 @@ class TestSpeakerQualityChange:
 
 
 class TestSpeakerStateReport:
-    async def test_send_state_report_maps_loading_to_stopped(self):
+    async def test_send_state_report_maps_loading_to_playing(self):
+        """A renderer between tracks is loading, not stopped. Reporting STOPPED
+        made the app answer a track change with a PAUSED SET_STATE (GitHub #22)."""
         from qobuz_proxy.backends import PlaybackState
 
         config = _make_speaker_config()
@@ -448,7 +525,7 @@ class TestSpeakerStateReport:
         await speaker._send_state_report(report)
 
         call_kwargs = speaker._ws_manager.send_state_update.call_args.kwargs
-        assert call_kwargs["playing_state"] == int(PlaybackState.STOPPED)
+        assert call_kwargs["playing_state"] == int(PlaybackState.PLAYING)
 
     async def test_send_state_report_maps_error_to_stopped(self):
         from qobuz_proxy.backends import PlaybackState
@@ -480,3 +557,162 @@ class TestSpeakerStateReport:
         report = MagicMock()
         # Should not raise
         await speaker._send_state_report(report)
+
+
+class TestNowPlayingStatus:
+    """get_status() must not report a volume the proxy doesn't control."""
+
+    @staticmethod
+    def _playing_speaker(**config_kwargs) -> Speaker:
+        from qobuz_proxy.backends import PlaybackState
+
+        config = _make_speaker_config(**config_kwargs)
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="id")
+        speaker._is_running = True
+
+        player = MagicMock()
+        player.state = PlaybackState.PLAYING
+        player.current_track.metadata = {"title": "Song", "quality_name": "FLAC Hi-Res"}
+        player._volume = 50  # Initial default — never updated in fixed-volume mode
+        speaker._player = player
+        return speaker
+
+    def test_reports_volume_when_proxy_controls_it(self):
+        speaker = self._playing_speaker(dlna_fixed_volume=False)
+        np = speaker.get_status()["now_playing"]
+
+        assert np["title"] == "Song"
+        assert np["volume"] == 50
+
+    def test_omits_volume_for_fixed_volume_speaker(self):
+        speaker = self._playing_speaker(dlna_fixed_volume=True)
+        status = speaker.get_status()
+
+        assert "volume" not in status["now_playing"]
+        assert status["config"]["fixed_volume"] is True
+
+    def test_local_speaker_ignores_stale_fixed_volume_flag(self):
+        """Fixed volume is a DLNA-only setting; a leftover flag on a local speaker
+        must not hide the volume the proxy does control."""
+        speaker = self._playing_speaker(backend_type="local", dlna_fixed_volume=True)
+        np = speaker.get_status()["now_playing"]
+
+        assert np["volume"] == 50
+
+    def test_omits_volume_for_local_fixed_volume_speaker(self):
+        speaker = self._playing_speaker(backend_type="local", audio_fixed_volume=True)
+        status = speaker.get_status()
+
+        assert "volume" not in status["now_playing"]
+        assert status["config"]["fixed_volume"] is True
+
+
+class TestQualitySourceStatus:
+    """get_status() must say where the effective quality came from."""
+
+    @staticmethod
+    async def _start_auto_speaker(recommended, confirmed):
+        from qobuz_proxy.backends.dlna import DLNABackend
+
+        config = _make_speaker_config(max_quality=AUTO_QUALITY)
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="app-id")
+
+        mock_backend = MagicMock(spec=DLNABackend)
+        mock_backend.name = "Mock DLNA"
+        mock_backend.get_recommended_quality.return_value = recommended
+        mock_backend.quality_detection_confirmed = confirmed
+
+        mock_proxy = MagicMock()
+        mock_proxy.start = AsyncMock()
+
+        with (
+            patch(
+                "qobuz_proxy.speaker.BackendFactory.create_from_config",
+                new_callable=AsyncMock,
+                return_value=mock_backend,
+            ),
+            patch("qobuz_proxy.speaker.AudioProxyServer", return_value=mock_proxy),
+            patch("qobuz_proxy.speaker.DiscoveryService") as mock_disc_cls,
+        ):
+            mock_disc_cls.return_value.start = AsyncMock()
+            await speaker.start()
+        return speaker
+
+    async def test_confirmed_auto_detection(self):
+        speaker = await self._start_auto_speaker(recommended=7, confirmed=True)
+        cfg = speaker.get_status()["config"]
+
+        assert cfg["max_quality"] == "auto"
+        assert cfg["effective_quality"] == 7
+        assert cfg["quality_source"] == "auto"
+
+    async def test_unconfirmed_auto_detection_is_fallback(self):
+        """gmediarender-style device: quality is a guess, the UI must say so."""
+        speaker = await self._start_auto_speaker(recommended=6, confirmed=False)
+        cfg = speaker.get_status()["config"]
+
+        assert cfg["max_quality"] == "auto"
+        assert cfg["effective_quality"] == 6
+        assert cfg["quality_source"] == "auto_fallback"
+
+    async def test_no_recommendation_is_fallback(self):
+        speaker = await self._start_auto_speaker(recommended=None, confirmed=False)
+        cfg = speaker.get_status()["config"]
+
+        assert cfg["quality_source"] == "auto_fallback"
+
+    def test_manual_quality(self):
+        config = _make_speaker_config(max_quality=27)
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="id")
+        cfg = speaker.get_status()["config"]
+
+        assert cfg["max_quality"] == 27
+        assert cfg["effective_quality"] == 27
+        assert cfg["quality_source"] == "manual"
+
+
+class TestStartFailureLogging:
+    """An offline renderer is an expected state and must not log as an error."""
+
+    async def test_offline_backend_logs_info_without_error(self, caplog):
+        import logging
+
+        from qobuz_proxy.backends import BackendNotFoundError
+
+        config = _make_speaker_config()
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="app-id")
+
+        with (
+            caplog.at_level(logging.INFO, logger="qobuz_proxy.speaker"),
+            patch(
+                "qobuz_proxy.speaker.BackendFactory.create_from_config",
+                new_callable=AsyncMock,
+                side_effect=BackendNotFoundError(
+                    "Failed to connect to DLNA device at 192.168.1.100:1400"
+                ),
+            ),
+        ):
+            result = await speaker.start()
+
+        assert result is False
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any(r.levelno == logging.INFO for r in caplog.records)
+
+    async def test_unexpected_start_failure_still_logs_error(self, caplog):
+        import logging
+
+        config = _make_speaker_config()
+        speaker = Speaker(config=config, api_client=_make_api_client(), app_id="app-id")
+
+        with (
+            caplog.at_level(logging.INFO, logger="qobuz_proxy.speaker"),
+            patch(
+                "qobuz_proxy.speaker.BackendFactory.create_from_config",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            result = await speaker.start()
+
+        assert result is False
+        assert any(r.levelno >= logging.ERROR for r in caplog.records)

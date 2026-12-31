@@ -7,7 +7,7 @@ Core playback controller that orchestrates queue, metadata, and audio backend.
 import asyncio
 import logging
 import time
-from typing import Callable, Optional, TYPE_CHECKING
+from typing import Awaitable, Callable, Optional, TYPE_CHECKING
 
 from qobuz_proxy.backends import (
     AudioBackend,
@@ -20,11 +20,50 @@ from .metadata import MetadataService
 
 if TYPE_CHECKING:
     from .state_reporter import StateReporter
+    from .play_reporter import PlayReporter
 
 logger = logging.getLogger(__name__)
 
 # Threshold for restart vs previous track (milliseconds)
 PREVIOUS_TRACK_THRESHOLD_MS = 3000
+
+# When we begin a track at a position beyond this, treat it as adopted mid-play
+# from the controlling app (a Connect handoff) rather than a play we initiated.
+# The app already reported/scrobbled that play, so we suppress our own
+# reportStreamingStart to avoid a duplicate Last.fm scrobble.
+_HANDOFF_POSITION_THRESHOLD_MS = 5000
+
+# While paused, the monitor watches for an external renderer stop. A DLNA
+# get_state() reads unrecognized device state strings as STOPPED (a failed read
+# keeps the last state, until the renderer has been unreachable long enough to
+# count as stopped), so a real stop must be confirmed by this many consecutive
+# STOPPED polls (~0.5s each) before ending the listen — one bad poll must not
+# prematurely stop a normal paused track or lose its resume position.
+_PAUSED_STOP_CONFIRMATIONS = 3
+
+# How often the monitor reads the renderer's volume while playing or paused, so
+# a change made outside the Qobuz app (the speaker's own app, Home Assistant)
+# reaches the app's slider.
+VOLUME_POLL_INTERVAL_SECONDS = 5.0
+# A volume read this soon after our own change can still return the old level
+# (a DLNA client may hold a change back for a moment), so it is skipped.
+VOLUME_SETTLE_SECONDS = 2.0
+# A volume read gives up after this long: a renderer that stopped answering
+# would otherwise hold it for the client's full retry budget (~34 s).
+VOLUME_READ_TIMEOUT_SECONDS = 3.0
+
+# After a WebSocket reconnect, the Qobuz server replays its last-known session
+# snapshot via SET_STATE — typically PAUSED at a position from before the drop.
+# If the renderer is actually still playing further along the same track, treat
+# that as a stale replay and ignore the pause/seek. This is the minimum gap
+# (renderer ahead of server) at which we suppress.
+_STALE_SNAPSHOT_THRESHOLD_MS = 5000
+
+# When the track we advance to cannot be played (Qobuz reports it "Not
+# available" in the user's region), ask the server to advance the queue.
+# If it never acknowledges the NEXT action, stop rather than wait forever.
+_UNAVAILABLE_SKIP_TIMEOUT_S = 10.0
+_MAX_UNAVAILABLE_SKIPS = 20
 
 
 class QobuzPlayer:
@@ -52,11 +91,14 @@ class QobuzPlayer:
         queue: QobuzQueue,
         metadata_service: MetadataService,
         backend: AudioBackend,
+        play_reporter: Optional["PlayReporter"] = None,
     ):
         """Initialize player."""
         self.queue = queue
         self.metadata = metadata_service
         self.backend = backend
+        # Optional: reports plays to Qobuz (listening history / Last.fm scrobbling).
+        self._play_reporter = play_reporter
 
         # Current track
         self._current_track: Optional[QueueTrack] = None
@@ -69,6 +111,19 @@ class QobuzPlayer:
         # State
         self._state: PlaybackState = PlaybackState.STOPPED
 
+        # Consecutive STOPPED polls seen while paused (external-stop detection).
+        self._paused_stop_polls = 0
+
+        # Playback command serialization. A track switch in the Qobuz app sends
+        # a burst of SET_STATE messages; without this lock the resulting
+        # load/play/stop calls overlap and fire concurrent SOAP control
+        # requests, which wedges DLNA AVTransport renderers. The generation
+        # counter lets a newer command supersede an older one still waiting on
+        # the lock (latest-command-wins).
+        self._playback_lock = asyncio.Lock()
+        self._command_generation = 0
+        self._playback_permission_check: Optional[Callable[[], Awaitable[bool]]] = None
+
         # State reporting - supports both callback and StateReporter
         self._state_update_callback: Optional[Callable[[], asyncio.Future]] = None
         self._state_reporter: Optional["StateReporter"] = None
@@ -77,6 +132,18 @@ class QobuzPlayer:
         self._volume: int = 50  # Cached volume level (0-100)
         self._fixed_volume: bool = False  # From config
         self._volume_report_callback: Optional[Callable[[int], asyncio.Future]] = None
+        # Volume changes go to the renderer one at a time and only the newest
+        # waiting level is sent: a slider drag sends a burst of levels, and a
+        # slow renderer (~200 ms per change on Sonos) would otherwise replay
+        # them all and echo each one back, pulling the app's slider backwards.
+        self._volume_lock = asyncio.Lock()
+        self._volume_request_seq = 0
+        self._volume_target: Optional[int] = None
+        self._last_volume_set_at = 0.0
+        self._next_volume_poll_at = 0.0
+        # The read runs beside the monitor loop so a slow renderer can't hold
+        # up position polling or gapless arming.
+        self._volume_sync_task: Optional[asyncio.Task] = None
 
         # File quality report callback - called when track starts playing
         self._file_quality_report_callback: Optional[Callable[[int], asyncio.Future]] = None
@@ -89,6 +156,14 @@ class QobuzPlayer:
         self._pending_next_track: Optional[dict] = None
         self._gapless_armed: bool = False
         self._transition_generation: int = 0
+        self._gapless_arm_lock: asyncio.Lock = asyncio.Lock()
+
+        # Unplayable-track skip: the track we are waiting to skip past, and the
+        # timeout that gives up if the server never names its successor.
+        self._skip_pending_track: Optional[QueueTrack] = None
+        self._request_next_track: Optional[Callable[[Callable[[], bool]], Awaitable[bool]]] = None
+        self._unavailable_skip_count = 0
+        self._skip_timeout_task: Optional[asyncio.Task] = None
 
         # Callback for next track info changes (from command handler)
         self._on_next_track_changed_callback: Optional[Callable[[], None]] = None
@@ -107,6 +182,7 @@ class QobuzPlayer:
         self.backend.on_playback_error(self._on_playback_error)
         self.backend.on_position_update(self._on_position_update)
         self.backend.on_next_track_started(self._on_next_track_started)
+        self.backend.on_playback_interrupted(self._on_playback_interrupted)
 
         logger.info("QobuzPlayer initialized")
 
@@ -137,15 +213,24 @@ class QobuzPlayer:
     async def stop(self) -> None:
         """Stop the player and clean up."""
         self._is_running = False
+        self._clear_skip_pending()
 
         # Cancel background tasks
-        for task in [self._playback_monitor_task, self._state_update_task]:
+        for task in [
+            self._playback_monitor_task,
+            self._state_update_task,
+            self._volume_sync_task,
+        ]:
             if task:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+
+        # Close any open play report (incl. a paused listen, which no longer
+        # closes on pause) so a shutdown mid-listen still lands in history.
+        await self._report_stopped()
 
         # Stop queue
         await self.queue.stop()
@@ -179,6 +264,9 @@ class QobuzPlayer:
     def set_fixed_volume_mode(self, enabled: bool) -> None:
         """Enable or disable fixed volume mode."""
         self._fixed_volume = enabled
+        if enabled:
+            # What get_volume() reports, so a re-broadcast tells the app 100 too.
+            self._volume = 100
         logger.info(f"Fixed volume mode: {enabled}")
 
     def set_next_track_callbacks(
@@ -217,12 +305,32 @@ class QobuzPlayer:
             logger.debug(f"Fixed volume mode: ignoring set_volume({level})")
             return self._volume  # Return current (ignored)
 
-        # Apply to backend
-        await self.backend.set_volume(clamped)
-        self._volume = clamped
+        self._volume_request_seq += 1
+        seq = self._volume_request_seq
+        self._volume_target = clamped
+        try:
+            async with self._volume_lock:
+                if seq != self._volume_request_seq:
+                    logger.debug(f"Volume {clamped} superseded by a newer level")
+                    return clamped
+                try:
+                    await self.backend.set_volume(clamped)
+                    self._volume = clamped
+                finally:
+                    self._last_volume_set_at = time.monotonic()
+                if seq != self._volume_request_seq:
+                    # A newer level is waiting and will report itself; echoing
+                    # this one would move the app's slider back.
+                    logger.info(f"Volume set to {clamped}")
+                    return clamped
 
-        # Report change to app
-        await self._report_volume_change()
+                # Report change to app
+                await self._report_volume_change()
+        finally:
+            # The newest request is done (or failed or was cancelled): nothing
+            # is on its way to the renderer any more.
+            if seq == self._volume_request_seq:
+                self._volume_target = None
 
         logger.info(f"Volume set to {clamped}")
         return clamped
@@ -237,7 +345,13 @@ class QobuzPlayer:
         Returns:
             New volume level after adjustment
         """
-        current = await self.get_volume()
+        # Build on a level still on its way to the renderer, not the old one.
+        # Otherwise use the cached level (kept fresh by the volume read-back):
+        # reading the renderer here would let two quick steps both start from
+        # the same level and lose one.
+        current = self._volume_target
+        if current is None:
+            current = self._volume
         new_level = current + delta
         return await self.set_volume(new_level)
 
@@ -264,6 +378,38 @@ class QobuzPlayer:
             await self._volume_report_callback(self._volume)
         except Exception as e:
             logger.error(f"Failed to report volume change: {e}")
+
+    async def _sync_volume_from_backend(self) -> None:
+        """Report a renderer volume change made outside the Qobuz app."""
+        now = time.monotonic()
+        if now < self._next_volume_poll_at:
+            return
+        self._next_volume_poll_at = now + VOLUME_POLL_INTERVAL_SECONDS
+        if (
+            self._fixed_volume
+            or self._volume_lock.locked()
+            or self._volume_target is not None
+            or now - self._last_volume_set_at < VOLUME_SETTLE_SECONDS
+        ):
+            return
+        seq = self._volume_request_seq
+        try:
+            level = await asyncio.wait_for(
+                self.backend.get_volume(), timeout=VOLUME_READ_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            logger.debug("Volume read timed out")
+            return
+        except Exception as e:
+            logger.debug(f"Volume read failed: {e}")
+            return
+        if seq != self._volume_request_seq or self._volume_lock.locked():
+            return  # The app changed the volume during the read
+        if level == self._volume:
+            return
+        logger.info(f"Speaker volume changed outside the app: {self._volume}% -> {level}%")
+        self._volume = level
+        await self._report_volume_change()
 
     async def broadcast_current_volume(self) -> None:
         """Refresh volume from the backend and re-emit it to the controller.
@@ -295,8 +441,13 @@ class QobuzPlayer:
             True if seek successful, False if rejected (no track loaded)
         """
         # Reject if no track loaded
-        if self._state == PlaybackState.STOPPED or not self._current_track:
+        if not self._current_track:
             logger.warning("Cannot seek: no track loaded")
+            return False
+        if self._state in (PlaybackState.STOPPED, PlaybackState.LOADING):
+            # Nothing is playing on the backend yet; the caller applies the
+            # start position when it issues play.
+            logger.debug(f"Seek to {position_ms}ms ignored: track not started ({self._state.name})")
             return False
 
         # Get track duration
@@ -349,6 +500,313 @@ class QobuzPlayer:
     # Playback Commands
     # =========================================================================
 
+    def _next_generation(self) -> int:
+        """Bump and return the playback command generation.
+
+        Public command entrypoints call this before awaiting the playback
+        lock. If a newer command bumps the generation while an older one is
+        still queued on the lock, the older one detects the mismatch after
+        acquiring and skips — so only the latest command in a burst runs.
+        """
+        self._command_generation += 1
+        return self._command_generation
+
+    def invalidate_pending_commands(self) -> None:
+        """Revoke queued/in-flight playback intents without interrupting current audio."""
+        self._next_generation()
+        self._clear_skip_pending()
+
+    def set_playback_permission_check(self, check: Callable[[], Awaitable[bool]]) -> None:
+        """Check renderer ownership before applying a remote session snapshot."""
+        self._playback_permission_check = check
+
+    async def release_external_playback(self) -> None:
+        """Forget live playback without sending commands to another source."""
+        self.invalidate_pending_commands()
+        self._transition_generation += 1
+        self._gapless_armed = False
+        self._pending_next_track = None
+        if self._clear_next_track_callback:
+            self._clear_next_track_callback()
+        self._state = PlaybackState.STOPPED
+        self._set_position(0)
+        self._report_paused()
+        await self._report_stopped()
+
+    def set_next_track_request_callback(
+        self, callback: Callable[[Callable[[], bool]], Awaitable[bool]]
+    ) -> None:
+        """Wire the renderer NEXT action, with a guard checked immediately before sending."""
+        self._request_next_track = callback
+
+    async def apply_remote_state(
+        self,
+        *,
+        track_id: Optional[str],
+        queue_item_id: Optional[int],
+        position_ms: Optional[int],
+        playing_state: Optional[int],
+        context_uuid: Optional[bytes] = None,
+    ) -> None:
+        """Apply a full SET_STATE intent from the app atomically.
+
+        A SET_STATE is a multi-step intent (load this track, seek here, then
+        play/pause/stop). Each SET_STATE message is dispatched as its own task,
+        so if these steps were applied via separate locked methods they could
+        interleave — an older SET_STATE could play a stale track after a newer
+        one already queued a different load. Applying the whole sequence under a
+        single lock acquisition and a single generation check makes the newest
+        SET_STATE win as a unit, with no interleaving.
+
+        Args:
+            track_id: Target track id, or None if the message had no currentQueueItem.
+            queue_item_id: Queue item id for the target track (if any).
+            position_ms: Target position, or None if no currentPosition was sent.
+            playing_state: Proto playing state (1=STOPPED, 2=PLAYING, 3=PAUSED),
+                or None if the message had no playingState.
+            context_uuid: Album/playlist context bytes for the target track, used
+                for play reporting (listening history / scrobbles).
+        """
+        # A SET_STATE that only updates the queue version or next item carries
+        # no playback intent. It must not supersede a track change still being
+        # loaded: the server's reply to a state report that crossed a manual
+        # skip is one of these, and taking a generation for it cancelled the
+        # skip's pending play, leaving the renderer stopped (GitHub #33).
+        if track_id is None and position_ms is None and playing_state is None:
+            return
+        # A replay of the failed current item is not a new playback intent.
+        # In particular it must not invalidate a NEXT waiting for the send lock.
+        pending = self._skip_pending_track
+        if (
+            self._request_next_track
+            and pending is not None
+            and playing_state not in (1, 3)
+            and (
+                track_id is None
+                or (
+                    track_id == pending.track_id
+                    and (queue_item_id is None or queue_item_id == pending.queue_item_id)
+                )
+            )
+        ):
+            return
+        # A bare "PLAYING" SET_STATE (no track), which the app sends right after
+        # the one naming the track, must not supersede an older one that still has
+        # a track change to apply: the track would never load and a quick second
+        # skip would be silently lost. It queues behind it on the lock instead.
+        # Stop/pause without a track are new intents and still supersede, and so
+        # does a seek (a position): only the latest of several queued seeks runs.
+        bare_play = track_id is None and playing_state == 2 and position_ms is None
+        gen = self._command_generation if bare_play else self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("SET_STATE superseded by newer command; skipping")
+                return
+
+            if self._playback_permission_check and not await self._playback_permission_check():
+                return
+            if gen != self._command_generation:
+                return
+
+            # Detect a stale session-restore snapshot (server replays an old
+            # PAUSED position after a reconnect while we're still playing). Done
+            # before any mutation so a replayed snapshot can't overwrite live
+            # state (position or context) with its outdated values.
+            stale = self._is_stale_pause_snapshot_locked(track_id, position_ms, playing_state)
+
+            if (
+                self._skip_pending_track is not None
+                and playing_state in (1, 3)
+                and (
+                    playing_state == 1
+                    or track_id is None
+                    or (
+                        track_id == self._skip_pending_track.track_id
+                        and (
+                            queue_item_id is None
+                            or queue_item_id == self._skip_pending_track.queue_item_id
+                        )
+                    )
+                )
+            ):
+                # A user stop/pause wins over a pending automatic skip, even
+                # when the app sends it without a current queue item.
+                self._clear_skip_pending()
+                self._unavailable_skip_count = 0
+                await self.backend.stop()
+                self._state = PlaybackState.STOPPED if playing_state == 1 else PlaybackState.PAUSED
+                await self._send_state_update()
+                return
+
+            if self._skip_pending_track is not None and track_id is None:
+                logger.debug("Ignoring SET_STATE without a queue item while skipping a track")
+                return
+
+            # Load if a track is specified and differs from the loaded one.
+            if track_id is not None:
+                cur = self._current_track
+                if (
+                    cur is not None
+                    and cur is self._skip_pending_track
+                    and cur.track_id == track_id
+                    and (queue_item_id is None or cur.queue_item_id == queue_item_id)
+                ):
+                    if self._request_next_track:
+                        # NEXT is already in flight. An echo of the unavailable
+                        # current item is not its acknowledgement: wait for a
+                        # new current item instead of issuing a second skip.
+                        return
+                    # The server acknowledged the unplayable item we reported as
+                    # current; its nextQueueItem (already stored by the command
+                    # handler) is where playback continues.
+                    await self._skip_past_unplayable_locked()
+                    return
+                if (
+                    cur is None
+                    or cur.track_id != track_id
+                    or cur is self._skip_pending_track
+                    or (playing_state == 2 and cur.streaming_url is None)
+                ):
+                    logger.info(f"Loading new track: {track_id}")
+                    load_context = context_uuid
+                    if (
+                        load_context is None
+                        and cur is not None
+                        and cur.track_id == track_id
+                        and (queue_item_id is None or cur.queue_item_id == queue_item_id)
+                    ):
+                        load_context = cur.context_uuid
+                    if not await self._load_track_locked(
+                        queue_item_id or 0,
+                        track_id,
+                        load_context,
+                        for_playback=playing_state == 2,
+                    ):
+                        failed = self._current_track
+                        if (
+                            playing_state == 2
+                            and failed is not None
+                            and failed.streaming_url is None
+                        ):
+                            # Asked to play a track that cannot be fetched (e.g.
+                            # "Not available" in this region): skip it as the
+                            # official app does.
+                            if gen != self._command_generation:
+                                return
+                            if self._request_next_track:
+                                await self._begin_skip_wait_locked()
+                            else:
+                                await self._skip_past_unplayable_locked()
+                        return
+                    if gen != self._command_generation:
+                        # A stop/next/other SET_STATE queued up while the URL
+                        # and metadata were fetched (e.g. the server deactivated
+                        # this renderer right after its join snapshot). Don't
+                        # push this track to the backend only for the queued
+                        # command to tear it down again.
+                        logger.info(
+                            f"SET_STATE superseded while loading track {track_id}; "
+                            "not starting playback"
+                        )
+                        if self._state == PlaybackState.LOADING:
+                            self._state = PlaybackState.STOPPED
+                        return
+                elif (
+                    not stale
+                    and queue_item_id
+                    and cur.queue_item_id
+                    and (cur.queue_item_id != queue_item_id)
+                ):
+                    # Same track but a different known queue occurrence id. Adopt
+                    # it. Only split the play report when not currently playing:
+                    # a paused/stopped track re-armed from a different slot is a
+                    # distinct play, so end the prior report and let the
+                    # subsequent play report fresh. While PLAYING the audio is
+                    # continuous (e.g. a queue reorder reassigned the id), so it
+                    # stays one listen — splitting it would double-scrobble.
+                    cur.queue_item_id = queue_item_id
+                    if context_uuid is not None:
+                        cur.context_uuid = context_uuid
+                    if self._state != PlaybackState.PLAYING:
+                        await self._report_stopped()
+                elif not stale:
+                    # Same play. Fill in a late queue item id if we never had a
+                    # real one, and adopt a changed/late context. Only overwrite
+                    # context with a real value so a context-less SET_STATE can't
+                    # wipe a known context.
+                    if queue_item_id and not cur.queue_item_id:
+                        cur.queue_item_id = queue_item_id
+                    if context_uuid is not None and cur.context_uuid != context_uuid:
+                        cur.context_uuid = context_uuid
+                        # The play may already be active in the reporter (we
+                        # return early from _play_locked while PLAYING), so
+                        # re-sync its session or the end report keeps the old
+                        # context.
+                        if self._play_reporter:
+                            self._play_reporter.update_context(
+                                track_id=track_id,
+                                context_uuid=self._format_context_uuid(context_uuid),
+                            )
+
+            # Position, then play/pause/stop — same order as the app expects.
+            if position_ms is not None and not stale:
+                await self.seek(position_ms)
+
+            if playing_state is not None and not stale:
+                if gen != self._command_generation:
+                    logger.debug("SET_STATE superseded before applying playback state; skipping")
+                    return
+                # Proto: 1=STOPPED, 2=PLAYING, 3=PAUSED
+                if playing_state == 2:
+                    await self._play_locked(position_ms or 0)
+                elif playing_state == 3:
+                    await self._pause_locked()
+                elif playing_state == 1:
+                    await self._stop_playback_locked()
+
+    def _is_stale_pause_snapshot_locked(
+        self,
+        track_id: Optional[str],
+        position_ms: Optional[int],
+        playing_state: Optional[int],
+    ) -> bool:
+        """Decide whether an inbound SET_STATE is a stale session-restore replay.
+
+        Must be called while holding ``_playback_lock`` so the live player state
+        it reads is consistent with the surrounding mutation. Returns True when
+        ALL of:
+          - server says PAUSED
+          - renderer is still PLAYING
+          - it's the same track the renderer is on
+          - server position is more than _STALE_SNAPSHOT_THRESHOLD_MS behind the
+            renderer's actual position
+        """
+        if playing_state != 3:
+            return False
+        if self._state != PlaybackState.PLAYING:
+            return False
+        if position_ms is None:
+            return False
+        # A different target track is a real command (track change), not a replay.
+        cur = self._current_track
+        if track_id is not None and (cur is None or cur.track_id != track_id):
+            return False
+
+        actual_pos = self.current_position_ms
+        gap_ms = actual_pos - position_ms
+        if gap_ms <= _STALE_SNAPSHOT_THRESHOLD_MS:
+            return False
+
+        logger.info(
+            "Ignoring stale SET_STATE: server says PAUSED at %dms, renderer is "
+            "PLAYING at %dms (%.1fs ahead) on same track — likely a session-"
+            "restore replay after WebSocket reconnect; keeping playback.",
+            position_ms,
+            actual_pos,
+            gap_ms / 1000.0,
+        )
+        return True
+
     async def play(self, position_ms: int = 0) -> bool:
         """
         Start or resume playback.
@@ -359,14 +817,32 @@ class QobuzPlayer:
         Returns:
             True if playback started/resumed successfully
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("play superseded by newer command; skipping")
+                return False
+            return await self._play_locked(position_ms)
+
+    async def _play_locked(self, position_ms: int = 0) -> bool:
         logger.debug(f"Play command, current state: {self._state}")
 
         # Resume from pause
         if self._state == PlaybackState.PAUSED:
-            await self.backend.resume()
+            if not await self.backend.resume():
+                # The renderer rejected the resume (e.g. SOAP failure) — stay
+                # PAUSED rather than reporting PLAYING over a silent device, and
+                # push the real PAUSED state so the app (which requested PLAY)
+                # corrects immediately instead of waiting for the next heartbeat.
+                logger.warning("Backend failed to resume; remaining paused")
+                await self._send_state_update()
+                return False
             self._state = PlaybackState.PLAYING
             self._position_timestamp_ms = int(time.time() * 1000)
             await self._send_state_update()
+            # Resume continues an existing listen — pass the current position so
+            # we don't re-report a start (and re-scrobble) on every pause/resume.
+            await self._report_playing(self._position_value_ms)
             logger.info("Playback resumed")
             return True
 
@@ -393,7 +869,7 @@ class QobuzPlayer:
             self._position_timestamp_ms = int(time.time() * 1000)
 
         # Start playback
-        success = await self._start_playback()
+        success = await self._start_playback(position_ms)
 
         # Seek if position > 0 and playback started
         if success and position_ms > 0:
@@ -410,6 +886,14 @@ class QobuzPlayer:
         Returns:
             True if track was reloaded successfully
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("reload_current_track superseded by newer command; skipping")
+                return False
+            return await self._reload_current_track_locked()
+
+    async def _reload_current_track_locked(self) -> bool:
         if not self._current_track:
             return False
 
@@ -434,7 +918,7 @@ class QobuzPlayer:
 
         if was_playing:
             # Restart playback from saved position
-            success = await self._start_playback()
+            success = await self._start_playback(saved_position)
             if success and saved_position > 0:
                 await self.backend.seek(saved_position)
             return success
@@ -443,6 +927,10 @@ class QobuzPlayer:
             self._state = PlaybackState.STOPPED
             self._position_value_ms = saved_position
             self._position_timestamp_ms = int(time.time() * 1000)
+            # End the paused play's report: the next play re-fetches at the new
+            # quality (new blob/format), so it must report as a fresh play rather
+            # than resume this now-stale session.
+            await self._report_stopped()
             return True
 
     async def pause(self) -> bool:
@@ -452,6 +940,14 @@ class QobuzPlayer:
         Returns:
             True if paused successfully
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("pause superseded by newer command; skipping")
+                return False
+            return await self._pause_locked()
+
+    async def _pause_locked(self) -> bool:
         if self._state != PlaybackState.PLAYING:
             logger.debug(f"Cannot pause in state {self._state}")
             return False
@@ -463,6 +959,12 @@ class QobuzPlayer:
         await self.backend.pause()
         self._state = PlaybackState.PAUSED
         await self._send_state_update()
+        # A pause does not end the listen — keeping the play-reporting session
+        # open across pause/resume avoids emitting a streaming-end (and a
+        # duplicate scrobble) on every pause. The session is closed on a real
+        # stop, track change, or track end. note_paused stops the played-time
+        # clock so paused time is excluded from the reported duration.
+        self._report_paused()
 
         logger.info("Playback paused")
         return True
@@ -473,8 +975,18 @@ class QobuzPlayer:
 
         Resets position to 0 but keeps queue position.
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("stop_playback superseded by newer command; skipping")
+                return
+            await self._stop_playback_locked()
+
+    async def _stop_playback_locked(self) -> None:
         # Clear gapless state — explicit stop
         self._clear_gapless_state()
+        self._clear_skip_pending()
+        self._unavailable_skip_count = 0
 
         await self.backend.stop()
 
@@ -483,6 +995,7 @@ class QobuzPlayer:
         self._position_timestamp_ms = int(time.time() * 1000)
 
         await self._send_state_update()
+        await self._report_stopped()
         logger.info("Playback stopped")
 
     async def load_track(
@@ -503,26 +1016,65 @@ class QobuzPlayer:
         Returns:
             True if track loaded successfully
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("load_track superseded by newer command; skipping")
+                return False
+            return await self._load_track_locked(queue_item_id, track_id)
+
+    async def _load_track_locked(
+        self,
+        queue_item_id: int,
+        track_id: str,
+        context_uuid: Optional[bytes] = None,
+        *,
+        for_playback: bool = False,
+    ) -> bool:
+        """Replace the current track and pre-fetch its URL and metadata.
+
+        ``for_playback`` says the caller starts playback right after. The player
+        then sits in LOADING rather than STOPPED for the load. LOADING is
+        reported as PLAYING + BUFFERING, so a track change never reaches the
+        app as "the renderer stopped" — which the app answered with a PAUSED
+        SET_STATE, leaving a manual skip on a paused track (GitHub #22).
+        """
         logger.info(f"Loading track: track_id={track_id}, queue_item_id={queue_item_id}")
+        self._clear_skip_pending()
+        self._clear_gapless_state()
 
         # Stop current playback if playing
         if self._state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            await self.backend.stop()
-            self._state = PlaybackState.STOPPED
+            await self.backend.stop(next_track_id=track_id)
+            # End the outgoing track's play report now that it's being replaced.
+            # Pause no longer ends the session, so a load-only track change (no
+            # immediate play) would otherwise leave the previous play unreported.
+            await self._report_stopped()
+        self._state = PlaybackState.LOADING if for_playback else PlaybackState.STOPPED
 
-        # Create track object
+        # Create track object. The context UUID identifies the album/playlist the
+        # track is played from and is required for Qobuz listening history /
+        # Last.fm scrobbles, so it must be carried onto the QueueTrack.
         self._current_track = QueueTrack(
             queue_item_id=queue_item_id,
             track_id=track_id,
+            context_uuid=context_uuid,
         )
+        # A fresh track starts at 0 (callers starting elsewhere set the position
+        # after loading) and its duration is unknown until metadata arrives.
+        # Without this a report sent during the load shows the new item at the
+        # old track's position and length.
+        self._set_position(0)
+        self._current_duration_ms = 0
 
         # Pre-fetch URL and metadata
         try:
             url = await self._get_track_url(track_id)
             if url:
-                self._current_track.streaming_url = url
+                self._current_track.set_streaming_url(url)
             else:
                 logger.error(f"Failed to get URL for track {track_id}")
+                self._state = PlaybackState.STOPPED
                 return False
 
             meta = await self._get_track_metadata(track_id)
@@ -536,6 +1088,7 @@ class QobuzPlayer:
 
         except Exception as e:
             logger.error(f"Failed to load track {track_id}: {e}")
+            self._state = PlaybackState.STOPPED
             return False
 
     async def play_track(
@@ -543,6 +1096,7 @@ class QobuzPlayer:
         queue_item_id: int,
         track_id: str,
         position_ms: int = 0,
+        context_uuid: Optional[bytes] = None,
     ) -> bool:
         """
         Play a specific track from the queue.
@@ -551,19 +1105,40 @@ class QobuzPlayer:
             queue_item_id: Queue item identifier
             track_id: Qobuz track ID
             position_ms: Starting position in milliseconds
+            context_uuid: Album/playlist context bytes, used for play reporting.
 
         Returns:
             True if playback started successfully
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("play_track superseded by newer command; skipping")
+                return False
+            return await self._play_track_locked(queue_item_id, track_id, position_ms, context_uuid)
+
+    async def _play_track_locked(
+        self,
+        queue_item_id: int,
+        track_id: str,
+        position_ms: int = 0,
+        context_uuid: Optional[bytes] = None,
+    ) -> bool:
         # Clear gapless state — explicit track change
         self._clear_gapless_state()
+        generation = self._command_generation
 
         logger.info(
             f"Play track requested: track_id={track_id}, queue_item_id={queue_item_id}, pos={position_ms}ms"
         )
 
         # Load the track first
-        if not await self.load_track(queue_item_id, track_id):
+        if not await self._load_track_locked(
+            queue_item_id, track_id, context_uuid, for_playback=True
+        ):
+            return False
+
+        if generation != self._command_generation:
             return False
 
         # Set starting position
@@ -571,7 +1146,7 @@ class QobuzPlayer:
         self._position_timestamp_ms = int(time.time() * 1000)
 
         # Start playback
-        success = await self._start_playback()
+        success = await self._start_playback(position_ms)
 
         # Seek if position > 0 and playback started
         if success and position_ms > 0:
@@ -627,17 +1202,26 @@ class QobuzPlayer:
         Returns:
             True if advanced to next track, False if at end
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("next_track superseded by newer command; skipping")
+                return False
+            return await self._next_track_locked()
+
+    async def _next_track_locked(self) -> bool:
         # Clear gapless state — explicit skip
         self._clear_gapless_state()
+        self._clear_skip_pending()
 
         logger.debug("Next track command")
 
-        # Stop current playback
-        if self._state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
-            await self.backend.stop()
-
         # Get next track from queue
         track = await self.queue.advance_to_next()
+
+        # Stop after resolving the target so local audio can retain its prefetch.
+        if self._state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+            await self.backend.stop(next_track_id=track.track_id if track else None)
 
         if not track:
             # End of queue
@@ -645,6 +1229,10 @@ class QobuzPlayer:
             self._current_track = None
             self._position_value_ms = 0
             await self._send_state_update()
+            # Report the finished play so the last track lands in listening
+            # history / is scrobbled, and the lingering session is closed (an
+            # open session would inflate the next play's reported duration).
+            await self._report_stopped()
             logger.info("End of queue - playback stopped")
             return False
 
@@ -663,8 +1251,17 @@ class QobuzPlayer:
         Returns:
             True if action taken successfully
         """
+        gen = self._next_generation()
+        async with self._playback_lock:
+            if gen != self._command_generation:
+                logger.debug("previous_track superseded by newer command; skipping")
+                return False
+            return await self._previous_track_locked()
+
+    async def _previous_track_locked(self) -> bool:
         # Clear gapless state — explicit navigation
         self._clear_gapless_state()
+        self._clear_skip_pending()
 
         logger.debug("Previous track command")
 
@@ -679,6 +1276,11 @@ class QobuzPlayer:
             self._position_value_ms = 0
             self._position_timestamp_ms = int(time.time() * 1000)
             await self._send_state_update()
+            if self._state == PlaybackState.PAUSED:
+                # Restarting a paused track ends the prior listen so the next
+                # resume reports the replay as a fresh play instead of merging
+                # into the open (paused) session.
+                await self._report_stopped()
             return True
 
         # Stop current playback
@@ -701,9 +1303,14 @@ class QobuzPlayer:
     # Internal Playback Management
     # =========================================================================
 
-    async def _start_playback(self) -> bool:
+    async def _start_playback(self, start_position_ms: int = 0) -> bool:
         """
         Start playback of current track.
+
+        Args:
+            start_position_ms: Position the track begins at. A large value means
+                we're adopting an in-progress track from the app (handoff), which
+                suppresses our play-start report.
 
         Returns:
             True if playback started successfully
@@ -719,8 +1326,10 @@ class QobuzPlayer:
         await self._send_state_update()
 
         try:
-            # Get streaming URL if not cached
-            url = track.streaming_url
+            # Get streaming URL if not cached. A cached URL past its TTL is
+            # treated as absent: a track loaded PAUSED and played later than
+            # the URL lifetime must not start from an expired URL.
+            url = None if track.url_is_stale() else track.streaming_url
             if not url:
                 url = await self._get_track_url(track.track_id)
                 if not url:
@@ -728,7 +1337,7 @@ class QobuzPlayer:
                     self._state = PlaybackState.ERROR
                     await self._send_state_update()
                     return False
-                track.streaming_url = url
+                track.set_streaming_url(url)
 
             # Get metadata if not cached
             meta: Optional[dict] = track.metadata if track.metadata else None
@@ -737,6 +1346,9 @@ class QobuzPlayer:
                 if meta:
                     track.metadata = meta
                     track.duration_ms = meta.get("duration_ms", 0)
+
+            # Get actual quality and format info from cache (set during URL fetch)
+            actual_quality, sample_rate, bit_depth = self.metadata.get_track_format(track.track_id)
 
             # Build backend metadata
             backend_meta = BackendTrackMetadata(
@@ -750,13 +1362,12 @@ class QobuzPlayer:
                 album=meta.get("album", "") if meta else "",
                 duration_ms=track.duration_ms,
                 artwork_url=meta.get("artwork_url", "") if meta else "",
+                sample_rate=sample_rate,
+                bit_depth=bit_depth,
             )
 
-            # Get actual quality from cache (set during URL fetch)
-            actual_quality = self.metadata.get_track_actual_quality(track.track_id)
-
-            # Log now playing with actual quality
-            self.metadata.log_now_playing_info(backend_meta, actual_quality)
+            # Log now playing with actual quality (0 = cache miss, fall back to max quality)
+            self.metadata.log_now_playing_info(backend_meta, actual_quality or None)
 
             # Report file quality if callback is set
             if self._file_quality_report_callback:
@@ -771,13 +1382,17 @@ class QobuzPlayer:
             # Start playback on backend
             await self.backend.play(url, backend_meta)
 
-            # Update state
+            # Update state. Report the start position, not 0 — the caller
+            # seeks the backend right after, and reporting 0 first makes the
+            # app's progress bar snap to 0:00 until the next heartbeat.
             self._state = PlaybackState.PLAYING
             self._current_duration_ms = track.duration_ms
-            self._position_value_ms = 0
+            self._unavailable_skip_count = 0
+            self._position_value_ms = start_position_ms
             self._position_timestamp_ms = int(time.time() * 1000)
 
             await self._send_state_update()
+            await self._report_playing(start_position_ms)
             return True
 
         except Exception as e:
@@ -785,6 +1400,54 @@ class QobuzPlayer:
             self._state = PlaybackState.ERROR
             await self._send_state_update()
             return False
+
+    # =========================================================================
+    # Play Reporting (Qobuz listening history / Last.fm scrobbling)
+    # =========================================================================
+
+    async def _report_playing(self, start_position_ms: int = 0) -> None:
+        """Tell the play reporter the current track is now playing.
+
+        A start beyond the handoff threshold means the app already owns (and
+        scrobbled) this play, so we track it locally but suppress our start
+        report to avoid a duplicate scrobble.
+        """
+        if not self._play_reporter or not self._current_track:
+            return
+        track = self._current_track
+        format_id = self.metadata.get_track_actual_quality(track.track_id) or 0
+        blob = self.metadata.get_track_blob(track.track_id) or ""
+        report_start = start_position_ms < _HANDOFF_POSITION_THRESHOLD_MS
+        await self._play_reporter.note_playing(
+            track_id=track.track_id,
+            format_id=format_id,
+            blob=blob,
+            context_uuid=self._format_context_uuid(track.context_uuid),
+            report_start=report_start,
+        )
+
+    async def _report_stopped(self) -> None:
+        """Tell the play reporter playback stopped (pause/stop/track end)."""
+        if not self._play_reporter:
+            return
+        await self._play_reporter.note_stopped()
+
+    def _report_paused(self) -> None:
+        """Tell the play reporter playback paused (session stays open)."""
+        if self._play_reporter:
+            self._play_reporter.note_paused()
+
+    @staticmethod
+    def _format_context_uuid(context_uuid: Optional[bytes]) -> Optional[str]:
+        """Format the 16-byte queue context UUID as a canonical UUID string."""
+        if not context_uuid:
+            return None
+        try:
+            import uuid
+
+            return str(uuid.UUID(bytes=bytes(context_uuid)))
+        except (ValueError, TypeError):
+            return None
 
     # =========================================================================
     # Position Tracking
@@ -825,10 +1488,18 @@ class QobuzPlayer:
     def _on_track_ended(self) -> None:
         """Callback when backend reports track ended naturally."""
         logger.debug("Track ended callback")
-        asyncio.create_task(self._handle_track_ended())
+        # Snapshot the track that ended synchronously, before any queued user
+        # command (stop/next/play) task can run. The automatic repeat restart
+        # is only valid while this exact track is still the active one.
+        asyncio.create_task(self._handle_track_ended(self._current_track))
 
-    async def _handle_track_ended(self) -> None:
-        """Handle natural track end."""
+    async def _handle_track_ended(self, ended_track: Optional[QueueTrack]) -> None:
+        """Handle natural track end.
+
+        ``ended_track`` is the track that was playing when the backend reported
+        the end, used to detect a user command that superseded the restart.
+        """
+        generation = self._command_generation
         # Clear gapless state — prevents stale gapless callbacks from racing
         self._transition_generation += 1
         self._gapless_armed = False
@@ -836,13 +1507,18 @@ class QobuzPlayer:
 
         logger.info("Track ended naturally")
 
+        # The track finished — report the completed play before advancing.
+        await self._report_stopped()
+
         # Get queue state to check repeat mode
         queue_state = await self.queue.get_state()
+        if generation != self._command_generation or ended_track is not self._current_track:
+            return
 
-        if queue_state.repeat_mode == RepeatMode.ONE:
-            # Restart current track
-            await self.backend.seek(0)
-            self._set_position(0)
+        if queue_state.repeat_mode == RepeatMode.ONE and ended_track is not None:
+            # Restart the current track from the beginning under repeat-one,
+            # unless a user command superseded us while we were reporting.
+            await self._restart_current_track(ended_track)
             return
 
         # Try to get next track from command handler (SET_STATE nextQueueItem)
@@ -855,11 +1531,17 @@ class QobuzPlayer:
                     self._clear_next_track_callback()
 
                 # Load and play the next track
-                await self.play_track(
+                advance_generation = self._command_generation + 1
+                started = await self.play_track(
                     queue_item_id=next_track_info["queueItemId"],
                     track_id=next_track_info["trackId"],
                     position_ms=0,
+                    context_uuid=next_track_info.get("contextUuid"),
                 )
+                if not started:
+                    # e.g. "Not available" in this region — skip past it
+                    # instead of leaving the album stopped (GitHub #21).
+                    await self._skip_past_unplayable(next_track_info, advance_generation)
                 return
 
         # No next track available - stop playback
@@ -868,6 +1550,177 @@ class QobuzPlayer:
         self._current_track = None
         self._position_value_ms = 0
         await self._send_state_update()
+
+    async def _restart_current_track(self, ended_track: QueueTrack) -> None:
+        """Restart the current track from the beginning (repeat-one).
+
+        ``ended_track`` is the track that ended. The restart only proceeds while
+        that exact track is still active and the player is still PLAYING — a
+        user stop (-> STOPPED), pause (-> PAUSED), or next/play (different
+        ``_current_track``) that raced the natural end therefore wins, and we
+        skip the replay rather than override their intent.
+        """
+        async with self._playback_lock:
+            if self._current_track is not ended_track or self._state != PlaybackState.PLAYING:
+                logger.debug("repeat-one restart superseded by user command; skipping")
+                return
+            await self._restart_current_track_locked()
+
+    async def _restart_current_track_locked(self) -> None:
+        """Restart the current track, assuming the playback lock is held.
+
+        On natural end the backend has already transitioned to STOPPED, so a
+        bare seek(0) leaves it silent — we must re-issue play. The cached URL
+        is cleared so a fresh, non-expired streaming link is fetched for the
+        repeat. ``_start_playback`` reports the new play; the completed one was
+        already reported by the caller.
+        """
+        if not self._current_track:
+            return
+        self._current_track.streaming_url = None
+        self._set_position(0)
+        await self._start_playback()
+
+    # =========================================================================
+    # Unplayable Track Skipping
+    # =========================================================================
+    #
+    # Qobuz albums can contain tracks that are "Not available" in the user's
+    # region: track/get answers 404 and no streaming URL exists. The official
+    # app skips them; so must we, or an album stops dead at the first one.
+    #
+    # A renderer only learns the current and the next queue item (via
+    # SET_STATE), so once the next item turns out to be unplayable we don't know
+    # what follows it. Reporting a new current item does not guarantee a
+    # SET_STATE response (#21). Echo the current queue version with the failed
+    # item, then explicitly request NEXT and wait for the server's selected
+    # current item. This preserves shuffle/repeat/queue-context ordering.
+
+    def _clear_skip_pending(self) -> None:
+        """Forget a pending unplayable-track skip and cancel its timeout."""
+        self._skip_pending_track = None
+        task = self._skip_timeout_task
+        self._skip_timeout_task = None
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+
+    async def _begin_skip_wait_locked(self) -> None:
+        """Report the unplayable current track and wait for the server to name its successor."""
+        track = self._current_track
+        if track is None:
+            return
+        generation = self._command_generation
+        if self._request_next_track:
+            self._unavailable_skip_count += 1
+            if self._unavailable_skip_count > _MAX_UNAVAILABLE_SKIPS:
+                logger.warning("Too many consecutive unavailable tracks; stopping playback")
+                await self._stop_playback_locked()
+                return
+        self._clear_skip_pending()
+        self._skip_pending_track = track
+        self._state = PlaybackState.LOADING
+        self._current_duration_ms = 0
+        self._set_position(0)
+        logger.info(
+            f"Track {track.track_id} cannot be played (not available); "
+            "waiting for the next queue item to skip to"
+        )
+        self._skip_timeout_task = asyncio.create_task(self._skip_wait_timeout(track))
+        await self._send_state_update()
+        if self._request_next_track:
+            sent = await self._request_next_track(
+                lambda: self._skip_pending_track is track and generation == self._command_generation
+            )
+            logger.info("Requested NEXT for unavailable track %s: sent=%s", track.track_id, sent)
+
+    async def _skip_wait_timeout(self, pending: QueueTrack) -> None:
+        await asyncio.sleep(_UNAVAILABLE_SKIP_TIMEOUT_S)
+        async with self._playback_lock:
+            if self._skip_pending_track is not pending:
+                return
+            logger.warning(
+                f"No next track received after unplayable track {pending.track_id}; "
+                "stopping playback"
+            )
+            self._clear_skip_pending()
+            self._state = PlaybackState.STOPPED
+            self._current_track = None
+            self._set_position(0)
+            await self._send_state_update()
+
+    async def _skip_past_unplayable_locked(self) -> bool:
+        """Skip from the unplayable current track to the server-provided next item.
+
+        Returns True if a playable track was started. If the next item is
+        unplayable too, the wait starts over for the item after it; if there is
+        no next item, playback stops at the end of the queue.
+        """
+        self._clear_skip_pending()
+        next_info = self._get_next_track_callback() if self._get_next_track_callback else None
+        if not next_info:
+            logger.info("No playable track follows the unavailable one; playback stopped")
+            self._state = PlaybackState.STOPPED
+            self._current_track = None
+            self._set_position(0)
+            await self._send_state_update()
+            return False
+
+        # Consume the next item like auto-advance does, or the gapless arm would
+        # queue the track we are about to play as its own successor.
+        if self._clear_next_track_callback:
+            self._clear_next_track_callback()
+
+        logger.info(f"Skipping unavailable track; playing next item {next_info['trackId']}")
+        if await self._play_track_locked(
+            next_info["queueItemId"],
+            next_info["trackId"],
+            0,
+            next_info.get("contextUuid"),
+        ):
+            return True
+        failed = self._current_track
+        if failed is not None and failed.streaming_url is None:
+            await self._begin_skip_wait_locked()
+        return False
+
+    async def _skip_past_unplayable(self, failed_info: dict, generation: int) -> None:
+        """Start the skip flow after an auto-advance into an unplayable track."""
+        async with self._playback_lock:
+            cur = self._current_track
+            if (
+                generation != self._command_generation
+                or cur is None
+                or cur.track_id != failed_info["trackId"]
+                or cur.queue_item_id != failed_info["queueItemId"]
+                or cur.streaming_url is not None
+            ):
+                # A user command took over meanwhile, or the failure was in the
+                # backend rather than the track being unavailable.
+                return
+            await self._begin_skip_wait_locked()
+
+    def _on_playback_interrupted(self, position_ms: int) -> None:
+        """Callback when the device stopped before the track ended."""
+        asyncio.create_task(self._handle_playback_interrupted(self._current_track, position_ms))
+
+    async def _handle_playback_interrupted(
+        self, track: Optional[QueueTrack], position_ms: int
+    ) -> None:
+        """Report a stop made outside Qobuz instead of advancing the queue.
+
+        Another controller (or the device's own buttons) stopped the renderer.
+        Auto-advancing here would take the renderer back from whoever stopped
+        it. Report where it stopped so a later play from the app resumes there.
+        """
+        async with self._playback_lock:
+            if self._current_track is not track or self._state != PlaybackState.PLAYING:
+                return
+            logger.info("Renderer stopped before the track ended; reporting playback stopped")
+            self._clear_gapless_state()
+            self._state = PlaybackState.STOPPED
+            self._set_position(position_ms)
+            await self._send_state_update()
+            await self._report_stopped()
 
     def _on_playback_error(self, message: str) -> None:
         """Callback when backend reports playback error."""
@@ -890,11 +1743,30 @@ class QobuzPlayer:
         self._pending_next_track = None
 
     async def _prepare_next_track_for_gapless(self) -> None:
-        """Prepare the next track for gapless playback on the backend."""
+        """Prepare the next track for gapless playback on the backend.
+
+        Serialized via a lock: overlapping calls (monitor loop racing a
+        re-arm) would each push the next track to the backend, and on Sonos
+        that queues the track twice — making it play twice.
+        """
         if not self.backend.supports_gapless or self._gapless_armed:
             return
 
         if not self._get_next_track_callback:
+            return
+
+        async with self._gapless_arm_lock:
+            await self._prepare_next_track_locked()
+
+    async def _prepare_next_track_locked(self) -> None:
+        """Arm the next track. Caller must hold `_gapless_arm_lock`."""
+        # Re-check after waiting on the lock — a concurrent arm may have won
+        if self._gapless_armed or not self._get_next_track_callback:
+            return
+        # Only a playing track has a "next". Arming after a stop landed (e.g.
+        # a deactivation racing a just-started play) would queue a track on an
+        # idle renderer.
+        if self._state != PlaybackState.PLAYING:
             return
 
         next_track_info = self._get_next_track_callback()
@@ -903,6 +1775,7 @@ class QobuzPlayer:
 
         track_id = next_track_info["trackId"]
         queue_item_id = next_track_info["queueItemId"]
+        my_generation = self._transition_generation
 
         try:
             # Fetch URL and metadata
@@ -913,6 +1786,7 @@ class QobuzPlayer:
 
             meta = await self._get_track_metadata(track_id)
 
+            _, sample_rate, bit_depth = self.metadata.get_track_format(track_id)
             backend_meta = BackendTrackMetadata(
                 track_id=track_id,
                 title=meta.get("title", f"Track {track_id}") if meta else f"Track {track_id}",
@@ -920,13 +1794,25 @@ class QobuzPlayer:
                 album=meta.get("album", "") if meta else "",
                 duration_ms=meta.get("duration_ms", 0) if meta else 0,
                 artwork_url=meta.get("artwork_url", "") if meta else "",
+                sample_rate=sample_rate,
+                bit_depth=bit_depth,
             )
 
             success = await self.backend.set_next_track(url, backend_meta, queue_item_id)
+
+            # State changed while arming (skip, stop, queue edit) — the arm
+            # is stale; undo it on the backend instead of marking it armed
+            if my_generation != self._transition_generation:
+                logger.debug(f"Gapless: discarding stale arm for track {track_id}")
+                if success:
+                    await self.backend.clear_next_track()
+                return
+
             if success:
                 self._pending_next_track = {
                     "trackId": track_id,
                     "queueItemId": queue_item_id,
+                    "contextUuid": next_track_info.get("contextUuid"),
                     "url": url,
                     "metadata": meta,
                     "backend_meta": backend_meta,
@@ -969,6 +1855,7 @@ class QobuzPlayer:
         self._current_track = QueueTrack(
             queue_item_id=queue_item_id,
             track_id=track_id,
+            context_uuid=next_info.get("contextUuid"),
             streaming_url=next_info.get("url"),
             metadata=meta or {},
             duration_ms=meta.get("duration_ms", 0) if meta else 0,
@@ -995,25 +1882,45 @@ class QobuzPlayer:
         if self._file_quality_report_callback and actual_quality:
             await self._file_quality_report_callback(actual_quality)
 
+        # Report the play swap: ends the previous track, starts this one.
+        await self._report_playing()
+
         # Send state update
         await self._send_state_update()
 
         # Try to arm the next next track
         await self._prepare_next_track_for_gapless()
 
-    async def _on_next_track_info_changed(self) -> None:
+    async def on_next_track_info_changed(self) -> None:
         """Called when command handler reports the next track info has changed."""
+        new_info = self._get_next_track_callback() if self._get_next_track_callback else None
+
+        # The server resends the same next track in bursts — if it's already
+        # armed, re-arming would queue a duplicate on the backend
+        pending = self._pending_next_track
+        if (
+            self._gapless_armed
+            and new_info is not None
+            and pending is not None
+            and new_info["trackId"] == pending["trackId"]
+            and new_info["queueItemId"] == pending["queueItemId"]
+            and new_info.get("contextUuid") == pending.get("contextUuid")
+        ):
+            logger.debug("Gapless: next track unchanged, keeping current arming")
+            return
+
         logger.debug("Gapless: next track info changed, re-arming")
 
-        # Clear current gapless arming
-        self._transition_generation += 1
-        self._gapless_armed = False
-        self._pending_next_track = None
-        await self.backend.clear_next_track()
+        async with self._gapless_arm_lock:
+            # Clear current gapless arming
+            self._transition_generation += 1
+            self._gapless_armed = False
+            self._pending_next_track = None
+            await self.backend.clear_next_track()
 
-        # Re-arm with new track if playing
-        if self._state == PlaybackState.PLAYING:
-            await self._prepare_next_track_for_gapless()
+            # Re-arm with new track if playing
+            if self._state == PlaybackState.PLAYING:
+                await self._prepare_next_track_locked()
 
     # =========================================================================
     # Background Tasks
@@ -1025,9 +1932,19 @@ class QobuzPlayer:
             try:
                 await asyncio.sleep(0.5)
 
+                if (
+                    self._state in (PlaybackState.PLAYING, PlaybackState.PAUSED)
+                    and time.monotonic() >= self._next_volume_poll_at
+                    and (self._volume_sync_task is None or self._volume_sync_task.done())
+                ):
+                    self._volume_sync_task = asyncio.create_task(self._sync_volume_from_backend())
+
                 if self._state == PlaybackState.PLAYING:
+                    self._paused_stop_polls = 0
                     # Poll backend state
                     backend_state = await self.backend.get_state()
+                    if self._state != PlaybackState.PLAYING:
+                        continue
 
                     if backend_state == PlaybackState.STOPPED:
                         # Track finished naturally (handled by callback)
@@ -1036,14 +1953,45 @@ class QobuzPlayer:
                         # External pause (e.g., DLNA device)
                         self._state = PlaybackState.PAUSED
                         await self._send_state_update()
+                        # Stop the played-time clock so this pause is excluded
+                        # from the reported duration, like an app-driven pause.
+                        self._report_paused()
 
                     # Update position from backend
                     position = await self.backend.get_position()
+                    if self._state != PlaybackState.PLAYING:
+                        continue
                     self._set_position(position)
 
                     # Try to arm gapless if not already armed
                     if not self._gapless_armed:
                         await self._prepare_next_track_for_gapless()
+
+                elif self._state == PlaybackState.PAUSED:
+                    # Keep watching while paused: a pause leaves the play-report
+                    # session open, so an external stop/timeout on the renderer
+                    # must close it (otherwise a later play merges into it).
+                    # Require consecutive STOPPED polls before trusting it —
+                    # a backend may report STOPPED for one odd poll (e.g. an unknown
+                    # DLNA state string), and one bad poll must not end a paused listen.
+                    if await self.backend.get_state() == PlaybackState.STOPPED:
+                        self._paused_stop_polls += 1
+                        if self._paused_stop_polls >= _PAUSED_STOP_CONFIRMATIONS:
+                            self._paused_stop_polls = 0
+                            self._state = PlaybackState.STOPPED
+                            # Zero the position like _stop_playback_locked: a
+                            # stale pause-point position makes "previous" try a
+                            # restart-seek on a stopped renderer (a no-op)
+                            # instead of navigating.
+                            self._position_value_ms = 0
+                            self._position_timestamp_ms = int(time.time() * 1000)
+                            await self._send_state_update()
+                            await self._report_stopped()
+                    else:
+                        self._paused_stop_polls = 0
+
+                else:
+                    self._paused_stop_polls = 0
 
             except asyncio.CancelledError:
                 break

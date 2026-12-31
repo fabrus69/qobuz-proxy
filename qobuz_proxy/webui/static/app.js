@@ -28,12 +28,30 @@
     }
 
     function startLogin() {
-        var origin = window.location.origin;
-        window.location.href = "/auth/login?origin=" + encodeURIComponent(origin);
+        // Use the document base (honors HA ingress <base href>) so the OAuth
+        // callback returns to this exact UI, prefix and all. Strip the trailing
+        // slash so the server can append "/auth/callback".
+        var base = document.baseURI.replace(/\/$/, "");
+        var url = "auth/login?origin=" + encodeURIComponent(base);
+        // Behind Home Assistant ingress the UI runs in an iframe. Qobuz (and the
+        // third-party providers on its sign-in page, e.g. Google) refuse to be
+        // framed, AND the OAuth callback can't return through ingress (HA's
+        // ingress_session cookie isn't sent on the cross-site return from Qobuz,
+        // so the callback 401s). So run login against the add-on's DIRECT port
+        // in a new top-level tab — host networking exposes it and /data (the
+        // saved token) is shared with this panel, which flips to "connected" via
+        // the /api/status poll once login completes.
+        if (window.self !== window.top) {
+            var port = window.QOBUZ_DIRECT_PORT || "8689";
+            var direct = window.location.protocol + "//" + window.location.hostname + ":" + port;
+            window.open(direct + "/auth/login?origin=" + encodeURIComponent(direct), "_blank");
+        } else {
+            window.location.href = url;
+        }
     }
 
     function logout() {
-        fetch("/api/auth/logout", { method: "POST" })
+        fetch("api/auth/logout", { method: "POST" })
             .then(function () {
                 showAuthState("disconnected");
                 lastSpeakersJson = null;
@@ -95,6 +113,27 @@
         return html;
     }
 
+    function deviceTypeOptions(selected) {
+        // Keys of DEVICE_TYPES in config.py; the type picks the Qobuz app icon.
+        var opts = [
+            { value: "speaker", label: "Speaker" },
+            { value: "streamer", label: "Streamer" },
+            { value: "soundbar", label: "Soundbar" },
+            { value: "headphones", label: "Headphones" },
+            { value: "tv", label: "TV" },
+            { value: "computer", label: "Computer" },
+            { value: "mobile", label: "Mobile" },
+            { value: "tablet", label: "Tablet" },
+            { value: "cast", label: "Cast" },
+        ];
+        var html = "";
+        for (var i = 0; i < opts.length; i++) {
+            var sel = String(selected) === opts[i].value ? ' selected' : '';
+            html += '<option value="' + opts[i].value + '"' + sel + '>' + opts[i].label + '</option>';
+        }
+        return html;
+    }
+
     // -------------------------------------------------------------------------
     // Speaker rendering
     // -------------------------------------------------------------------------
@@ -110,6 +149,9 @@
         if (state === "disconnected") {
             badgeClass = "badge-disconnected";
             badgeLabel = "Disconnected";
+        } else if (state === "starting") {
+            badgeClass = "badge-starting";
+            badgeLabel = "Starting";
         } else if (state === "playing") {
             badgeClass = "badge-playing";
             badgeLabel = "Playing";
@@ -136,7 +178,6 @@
         var html = '<div class="speaker-actions">';
         var idArg = escapeAttr(JSON.stringify(s.id));
         html += '<button onclick="editSpeaker(' + idArg + ')">Edit</button>';
-        html += '<button onclick="removeSpeaker(' + idArg + ')" style="color:#ef9a9a;">Remove</button>';
         html += '</div>';
         return html;
     }
@@ -144,6 +185,7 @@
     function renderSpeakerCard(s) {
         var state = (s.status || "idle").toLowerCase();
         var np = s.now_playing;
+        var cfg = s.config || {};
         var isActive = np && (state === "playing" || state === "paused");
 
         var html = '<div class="speaker-card">';
@@ -173,7 +215,11 @@
 
             var meta = [];
             if (np.quality) meta.push(escapeHtml(np.quality));
-            if (np.volume !== undefined) meta.push('Vol ' + np.volume + '%');
+            if (cfg.fixed_volume) {
+                meta.push('Fixed volume');
+            } else if (np.volume !== undefined) {
+                meta.push('Vol ' + np.volume + '%');
+            }
             if (meta.length) {
                 html += '<div class="speaker-meta">' + meta.join(' · ') + '</div>';
             }
@@ -187,15 +233,26 @@
             html += '<div style="flex:1;min-width:0;">';
             html += renderSpeakerHeader(s);
 
-            var cfg = s.config || {};
             var idleParts = [];
             if (s.backend === "dlna" && cfg.dlna_ip) {
                 idleParts.push(escapeHtml(cfg.dlna_ip + ':' + (cfg.dlna_port || 1400)));
             } else if (s.backend === "local" && cfg.audio_device) {
                 idleParts.push(escapeHtml(cfg.audio_device));
             }
+            if (cfg.effective_quality) {
+                var qText = qualityLabel(cfg.effective_quality);
+                if (cfg.max_quality === "auto") {
+                    qText += " (auto)";
+                }
+                idleParts.push(escapeHtml(qText));
+            }
             if (idleParts.length) {
                 html += '<div class="speaker-idle-info">' + idleParts.join(' · ') + '</div>';
+            }
+            if (cfg.quality_source === "auto_fallback" && state !== "disconnected") {
+                html += '<div class="speaker-idle-info" style="color:#e0a030;">' +
+                    'Couldn\'t detect this device\'s hi-res support. ' +
+                    'Pick a quality in Edit if it supports better than CD.</div>';
             }
 
             html += '</div>'; // flex child
@@ -216,26 +273,48 @@
         html += '<input type="text" id="edit-name" value="' + escapeHtml(s.name) + '">';
         html += '</div>';
 
+        var cfg = s.config || {};
         if (s.backend === "dlna") {
             html += '<div class="form-group">';
-            html += '<label>DLNA URL</label>';
-            html += '<input type="text" id="edit-dlna-url" value="' + escapeHtml(s.dlna_url || "") + '" placeholder="http://192.168.1.x:1400/xml/device_description.xml">';
+            html += '<label>IP Address</label>';
+            html += '<input type="text" id="edit-dlna-ip" value="' + escapeHtml(cfg.dlna_ip || "") + '" placeholder="192.168.1.x">';
             html += '</div>';
+            html += '<div class="form-group">';
+            html += '<label>Port</label>';
+            html += '<input type="number" id="edit-dlna-port" value="' + escapeHtml(String(cfg.dlna_port || 1400)) + '">';
+            html += '</div>';
+            html += '<div class="form-group">';
+            html += '<label>Description URL (optional)</label>';
+            html += '<input type="text" id="edit-dlna-url" value="' + escapeHtml(cfg.description_url || "") + '" placeholder="http://192.168.1.x:1400/xml/device_description.xml">';
+            html += '</div>';
+            html += '<div class="form-group"><label><input type="checkbox" id="edit-fixed-vol" style="width:auto;display:inline;margin-right:6px;"' + (cfg.fixed_volume ? ' checked' : '') + '> Fixed volume</label></div>';
         } else if (s.backend === "local") {
             html += '<div class="form-group">';
             html += '<label>Audio Device (leave blank for default)</label>';
-            html += '<input type="text" id="edit-audio-device" value="' + escapeHtml(s.audio_device || "") + '" placeholder="default">';
+            html += '<input type="text" id="edit-audio-device" value="' + escapeHtml(cfg.audio_device || "") + '" placeholder="default">';
             html += '</div>';
+            html += '<div class="form-group"><label><input type="checkbox" id="edit-fixed-vol" style="width:auto;display:inline;margin-right:6px;"' + (cfg.fixed_volume ? ' checked' : '') + '> Fixed volume (output at 100%)</label></div>';
         }
 
         html += '<div class="form-group">';
         html += '<label>Max Quality</label>';
-        html += '<select id="edit-quality">' + qualityOptions(s.max_quality || "auto") + '</select>';
+        html += '<select id="edit-quality">' + qualityOptions(cfg.max_quality || "auto") + '</select>';
+        if (cfg.quality_source === "auto_fallback") {
+            html += '<div class="muted" style="font-size:12px;margin-top:4px;color:#e0a030;">' +
+                'This device doesn\'t report its hi-res support, so Auto uses CD (16/44). ' +
+                'Pick a quality if it supports better than CD.</div>';
+        }
+        html += '</div>';
+
+        html += '<div class="form-group">';
+        html += '<label>Device type (icon in the Qobuz app)</label>';
+        html += '<select id="edit-device-type">' + deviceTypeOptions(cfg.device_type || "speaker") + '</select>';
         html += '</div>';
 
         html += '<div class="button-group">';
         html += '<button id="edit-speaker-submit" onclick="submitEditSpeaker(' + escapeAttr(JSON.stringify(s.id)) + ', ' + escapeAttr(JSON.stringify(s.backend)) + ')">Save</button>';
         html += '<button class="button-secondary" onclick="cancelEdit()">Cancel</button>';
+        html += '<button class="button-danger" style="margin-left:auto;" onclick="removeSpeaker(' + escapeAttr(JSON.stringify(s.id)) + ')">Remove</button>';
         html += '</div>';
 
         html += '</div>';
@@ -384,7 +463,7 @@
         }
         if (rescanBtn) rescanBtn.disabled = true;
 
-        fetch("/api/discover/dlna", {
+        fetch("api/discover/dlna", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ timeout: 5 }),
@@ -427,7 +506,7 @@
     }
 
     function startAudioDeviceDiscovery() {
-        fetch("/api/discover/audio-devices")
+        fetch("api/discover/audio-devices")
             .then(function (r) {
                 if (r.status === 404) throw new Error("not_supported");
                 return r.json();
@@ -547,11 +626,17 @@
             html += '<label>Audio device (leave blank for default)</label>';
             html += '<input type="text" id="new-audio-device" value="' + escapeHtml(defaultDevice) + '" placeholder="default">';
             html += '</div>';
+            html += '<div class="form-group"><label><input type="checkbox" id="new-fixed-vol" style="width:auto;display:inline;margin-right:6px;"> Fixed volume (output at 100%)</label></div>';
         }
 
         html += '<div class="form-group">';
         html += '<label>Max quality</label>';
         html += '<select id="new-quality">' + qualityOptions("auto") + '</select>';
+        html += '</div>';
+
+        html += '<div class="form-group">';
+        html += '<label>Device type (icon in the Qobuz app)</label>';
+        html += '<select id="new-device-type">' + deviceTypeOptions("speaker") + '</select>';
         html += '</div>';
 
         html += '<div class="button-group">';
@@ -572,10 +657,12 @@
         }
 
         var quality = document.getElementById("new-quality");
+        var deviceType = document.getElementById("new-device-type");
         var payload = {
             name: name,
             backend: selectedBackend,
             max_quality: quality ? quality.value : "auto",
+            device_type: deviceType ? deviceType.value : "speaker",
         };
 
         if (selectedBackend === "dlna") {
@@ -594,6 +681,8 @@
         } else if (selectedBackend === "local") {
             var devEl = document.getElementById("new-audio-device");
             payload.audio_device = devEl ? devEl.value.trim() : "";
+            var localFixedVolEl = document.getElementById("new-fixed-vol");
+            payload.fixed_volume = localFixedVolEl ? localFixedVolEl.checked : false;
         }
 
         var submitBtn = document.getElementById("add-speaker-submit");
@@ -602,7 +691,7 @@
             submitBtn.textContent = "Adding…";
         }
 
-        fetch("/api/speakers", {
+        fetch("api/speakers", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -656,13 +745,28 @@
             name: name,
             max_quality: quality ? quality.value : "auto",
         };
+        var deviceType = document.getElementById("edit-device-type");
+        if (deviceType) payload.device_type = deviceType.value;
 
         if (backend === "dlna") {
+            var ipEl = document.getElementById("edit-dlna-ip");
+            var portEl = document.getElementById("edit-dlna-port");
             var urlEl = document.getElementById("edit-dlna-url");
-            payload.dlna_url = urlEl ? urlEl.value.trim() : "";
+            var ip = ipEl ? ipEl.value.trim() : "";
+            if (!ip) {
+                showError("IP address is required.");
+                return;
+            }
+            payload.dlna_ip = ip;
+            payload.dlna_port = portEl ? (parseInt(portEl.value) || 1400) : 1400;
+            payload.description_url = urlEl ? urlEl.value.trim() : "";
+            var fixedVolEl = document.getElementById("edit-fixed-vol");
+            if (fixedVolEl) payload.fixed_volume = fixedVolEl.checked;
         } else if (backend === "local") {
             var devEl = document.getElementById("edit-audio-device");
             payload.audio_device = devEl ? devEl.value.trim() : "";
+            var localFixedVolEl = document.getElementById("edit-fixed-vol");
+            if (localFixedVolEl) payload.fixed_volume = localFixedVolEl.checked;
         }
 
         var submitBtn = document.getElementById("edit-speaker-submit");
@@ -671,7 +775,7 @@
             submitBtn.textContent = "Saving…";
         }
 
-        fetch("/api/speakers/" + encodeURIComponent(id), {
+        fetch("api/speakers/" + encodeURIComponent(id), {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -682,9 +786,12 @@
                 }
                 return r.json();
             })
-            .then(function () {
+            .then(function (data) {
                 editingSpeakerId = null;
                 lastSpeakersJson = null;
+                if (data && data.warning) {
+                    showError(data.warning);
+                }
                 fetchStatus();
             })
             .catch(function (err) {
@@ -703,13 +810,14 @@
     function removeSpeaker(id) {
         if (!confirm("Remove this speaker?")) return;
 
-        fetch("/api/speakers/" + encodeURIComponent(id), { method: "DELETE" })
+        fetch("api/speakers/" + encodeURIComponent(id), { method: "DELETE" })
             .then(function (r) {
                 if (!r.ok) {
                     return r.json().then(function (d) { throw new Error(d.error || "Failed to remove speaker"); });
                 }
             })
             .then(function () {
+                editingSpeakerId = null;
                 lastSpeakersJson = null;
                 fetchStatus();
             })
@@ -737,7 +845,7 @@
     // -------------------------------------------------------------------------
 
     function fetchStatus() {
-        fetch("/api/status")
+        fetch("api/status")
             .then(function (response) {
                 if (!response.ok) throw new Error("HTTP " + response.status);
                 return response.json();

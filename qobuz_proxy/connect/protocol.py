@@ -61,6 +61,13 @@ class QConnectMessageType(IntEnum):
     SRVR_CTRL_QUEUE_TRACKS_LOADED = 91
 
 
+class JoinSessionReason(IntEnum):
+    """Join reasons used by the Qobuz client (web bundle 8.2.0-b034)."""
+
+    CONTROLLER_REQUEST = 1
+    RECONNECTION = 2
+
+
 @dataclass
 class DecodedMessage:
     """Decoded WebSocket message."""
@@ -103,12 +110,22 @@ class ProtocolCodec:
             device_uuid: 16-byte device UUID
         """
         self.device_uuid = device_uuid
+        # Envelope msgId and batch messagesId are independent sequences.
+        # The server validates that envelope msgIds on a connection increase
+        # with only small gaps, so the envelope counter must not be consumed
+        # by anything else.
         self._msg_counter = 0
+        self._batch_counter = 0
 
     def _next_msg_id(self) -> int:
-        """Get next message ID."""
+        """Get next envelope message ID."""
         self._msg_counter += 1
         return self._msg_counter
+
+    def _next_batch_id(self) -> int:
+        """Get next QConnectBatch messagesId."""
+        self._batch_counter += 1
+        return self._batch_counter
 
     def _now_ms(self) -> int:
         """Current time in milliseconds."""
@@ -234,7 +251,7 @@ class ProtocolCodec:
         # Wrap in QConnectBatch
         batch = payload_pb2.QConnectBatch()
         batch.messagesTime = self._now_ms()
-        batch.messagesId = self._next_msg_id()
+        batch.messagesId = self._next_batch_id()
         batch.messages.append(qc_msg)
 
         return self.encode_payload(batch.SerializeToString())
@@ -246,6 +263,11 @@ class ProtocolCodec:
         session_uuid: bytes,
         initial_state: Optional[common_pb2.RendererState] = None,
         max_audio_quality: int = 27,
+        *,
+        supports_volume_control: bool = True,
+        device_type: int = common_pb2.DEVICE_TYPE_SPEAKER,
+        is_active: bool = False,
+        reason: JoinSessionReason = JoinSessionReason.RECONNECTION,
     ) -> bytes:
         """
         Encode join session message (sent when connecting).
@@ -256,6 +278,10 @@ class ProtocolCodec:
             session_uuid: 16-byte session UUID to join
             initial_state: Optional initial renderer state
             max_audio_quality: Max quality ID (5=MP3, 6=CD, 7=Hi-Res 96k, 27=Hi-Res 192k)
+            supports_volume_control: Whether the app may control device volume.
+            device_type: DeviceType enum value; selects the icon shown in the app.
+            is_active: Request activation or restore this renderer's session ownership.
+            reason: Distinguish explicit selection from transport reconnection.
 
         Returns:
             Encoded frame bytes
@@ -266,7 +292,7 @@ class ProtocolCodec:
         device_info.friendlyName = friendly_name
         device_info.brand = "QobuzProxy"
         device_info.model = "Python"
-        device_info.type = common_pb2.DEVICE_TYPE_SPEAKER
+        device_info.type = device_type
         device_info.softwareVersion = "py-1.0.0"
 
         # Device capabilities - map quality ID to protocol value
@@ -274,15 +300,15 @@ class ProtocolCodec:
         caps = common_pb2.DeviceCapabilities()
         caps.minAudioQuality = 1
         caps.maxAudioQuality = proto_quality
-        caps.volumeRemoteControl = 2  # CONTROLLER
+        caps.volumeRemoteControl = 2 if supports_volume_control else 1  # CONTROLLER / DEVICE
         device_info.capabilities.CopyFrom(caps)
 
         # Build JoinSession message
         join = payload_pb2.RndrSrvrJoinSession()
         join.sessionUuid = session_uuid  # Required!
         join.deviceInfo.CopyFrom(device_info)
-        join.reason = 1  # Normal join
-        join.isActive = True
+        join.reason = reason
+        join.isActive = is_active
 
         if initial_state:
             join.initialState.CopyFrom(initial_state)
@@ -295,7 +321,7 @@ class ProtocolCodec:
         # Wrap in QConnectBatch
         batch = payload_pb2.QConnectBatch()
         batch.messagesTime = self._now_ms()
-        batch.messagesId = self._next_msg_id()
+        batch.messagesId = self._next_batch_id()
         batch.messages.append(qc_msg)
 
         return self.encode_payload(batch.SerializeToString())
@@ -319,9 +345,20 @@ class ProtocolCodec:
 
         batch = payload_pb2.QConnectBatch()
         batch.messagesTime = self._now_ms()
-        batch.messagesId = self._next_msg_id()
+        batch.messagesId = self._next_batch_id()
         batch.messages.append(qc_msg)
 
+        return self.encode_payload(batch.SerializeToString())
+
+    def encode_next_track(self) -> bytes:
+        """Request the server's next queue item using renderer action NEXT=2."""
+        message = payload_pb2.QConnectMessage()
+        message.messageType = QConnectMessageType.RNDR_SRVR_RENDERER_ACTION
+        message.rndrSrvrRendererAction.action = 2
+        batch = payload_pb2.QConnectBatch()
+        batch.messagesTime = self._now_ms()
+        batch.messagesId = self._next_batch_id()
+        batch.messages.append(message)
         return self.encode_payload(batch.SerializeToString())
 
     def encode_file_audio_quality_changed(
@@ -363,7 +400,7 @@ class ProtocolCodec:
 
         batch = payload_pb2.QConnectBatch()
         batch.messagesTime = self._now_ms()
-        batch.messagesId = self._next_msg_id()
+        batch.messagesId = self._next_batch_id()
         batch.messages.append(qc_msg)
 
         return self.encode_payload(batch.SerializeToString())
@@ -405,7 +442,7 @@ class ProtocolCodec:
 
         batch = payload_pb2.QConnectBatch()
         batch.messagesTime = self._now_ms()
-        batch.messagesId = self._next_msg_id()
+        batch.messagesId = self._next_batch_id()
         batch.messages.append(qc_msg)
 
         return self.encode_payload(batch.SerializeToString())
@@ -439,7 +476,7 @@ class ProtocolCodec:
 
         batch = payload_pb2.QConnectBatch()
         batch.messagesTime = self._now_ms()
-        batch.messagesId = self._next_msg_id()
+        batch.messagesId = self._next_batch_id()
         batch.messages.append(qc_msg)
 
         return self.encode_payload(batch.SerializeToString())

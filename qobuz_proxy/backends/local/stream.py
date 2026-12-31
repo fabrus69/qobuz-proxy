@@ -66,11 +66,16 @@ class AudioOutputStream:
             callback=self._audio_callback,
         )
         logger.debug(
-            f"Audio stream opened: {sample_rate}Hz, {channels}ch, " f"blocksize={self._blocksize}"
+            f"Audio stream opened: {sample_rate}Hz, {channels}ch, blocksize={self._blocksize}"
         )
 
     def start(self) -> None:
-        """Start the audio stream."""
+        """Start the audio stream.
+
+        Clears any lingering pause: a track started while the previous one was
+        paused must play, not sit behind a callback that emits silence forever.
+        """
+        self._paused = False
         if self._stream:
             self._stream.start()
 

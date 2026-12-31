@@ -126,6 +126,16 @@ class DiscoveryService:
         """Get tokens received from last connection request."""
         return self._received_tokens
 
+    def set_session(self, tokens: ConnectTokens) -> None:
+        """Record the session selected by the app."""
+        self._received_tokens = tokens
+        self._current_session_id = tokens.session_id
+
+    def clear_session(self) -> None:
+        """Require a fresh app handshake after releasing playback ownership."""
+        self._received_tokens = None
+        self._current_session_id = ""
+
     # -------------------------------------------------------------------------
     # HTTP Server
     # -------------------------------------------------------------------------
@@ -180,7 +190,7 @@ class DiscoveryService:
         quality_str = QUALITY_TO_HTTP.get(quality_id, "HIRES_L3")
 
         response = {
-            "type": "SPEAKER",
+            "type": self.config.device.device_type.upper(),
             "friendly_name": self.config.device.name,
             "model_display_name": "qobuz-proxy",
             "brand_display_name": "qobuz-proxy",
@@ -219,8 +229,7 @@ class DiscoveryService:
                 return web.json_response({"error": "Invalid tokens"}, status=400)
 
             # Store tokens
-            self._received_tokens = tokens
-            self._current_session_id = tokens.session_id
+            self.set_session(tokens)
 
             logger.info(f"Received connection from app (session: {tokens.session_id[:8]}...)")
 
@@ -277,7 +286,7 @@ class DiscoveryService:
 
         properties = {
             "path": "/streamcore",
-            "type": "SPEAKER",
+            "type": self.config.device.device_type.upper(),
             "sdk_version": SDK_VERSION,
             "Name": self.config.device.name,  # Original name for display
             "device_uuid": self.config.device.uuid,
@@ -291,7 +300,10 @@ class DiscoveryService:
             properties=properties,
         )
 
-        self._zeroconf = Zeroconf()
+        # Register on the same interface we advertise. Joining every Docker
+        # bridge can exhaust Linux's multicast membership limit before the LAN
+        # interface is reached, leaving the speaker intermittently undiscoverable.
+        self._zeroconf = Zeroconf(interfaces=[local_ip])
         loop = asyncio.get_event_loop()
         try:
             await loop.run_in_executor(None, self._zeroconf.register_service, self._service_info)

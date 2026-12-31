@@ -34,6 +34,25 @@ DEFAULT_PROXY_PORT = 7120
 # Namespace UUID for deterministic speaker UUID generation
 _SPEAKER_UUID_NAMESPACE = uuid.UUID("f47ac10b-58cc-4372-a567-0e02b2c3d479")
 
+# Qobuz Connect device types (DeviceType enum in protos/qconnect_common.proto).
+# The type selects the icon the Qobuz app shows for the device. The enum values
+# come from StreamCore32 (https://github.com/tobiasguyer/StreamCore32); qonductor
+# (https://github.com/nickblt/qonductor, Rust) uses the same values. The names are
+# the ones the Qobuz web player uses, as documented by qobuz-connect
+# (https://github.com/ciaens/qobuz-connect).
+DEFAULT_DEVICE_TYPE = "speaker"
+DEVICE_TYPES = {
+    "speaker": 1,
+    "streamer": 2,
+    "tv": 3,
+    "soundbar": 4,
+    "computer": 5,
+    "mobile": 6,
+    "cast": 7,
+    "headphones": 8,
+    "tablet": 9,
+}
+
 # Valid log levels
 VALID_LOG_LEVELS = {"debug", "info", "warning", "error"}
 
@@ -47,6 +66,7 @@ ENV_MAPPINGS = {
     "QOBUZ_MAX_QUALITY": ("qobuz", "max_quality"),
     # Device
     "QOBUZPROXY_DEVICE_NAME": ("device", "name"),
+    "QOBUZPROXY_DEVICE_TYPE": ("device", "device_type"),
     # DLNA
     "QOBUZPROXY_DLNA_IP": ("backend", "dlna", "ip"),
     "QOBUZPROXY_DLNA_PORT": ("backend", "dlna", "port"),
@@ -56,6 +76,7 @@ ENV_MAPPINGS = {
     # Local audio
     "QOBUZPROXY_AUDIO_DEVICE": ("backend", "local", "device"),
     "QOBUZPROXY_AUDIO_BUFFER_SIZE": ("backend", "local", "buffer_size"),
+    "QOBUZPROXY_AUDIO_FIXED_VOLUME": ("backend", "local", "fixed_volume"),
     # Server
     "QOBUZPROXY_HTTP_PORT": ("server", "http_port"),
     "QOBUZPROXY_PROXY_PORT": ("backend", "dlna", "proxy_port"),
@@ -86,6 +107,7 @@ class DeviceConfig:
 
     name: str = "QobuzProxy"
     uuid: str = ""  # Auto-generated if empty
+    device_type: str = DEFAULT_DEVICE_TYPE  # Key of DEVICE_TYPES
 
     def __post_init__(self) -> None:
         if not self.uuid:
@@ -109,6 +131,7 @@ class LocalConfig:
 
     device: str = "default"  # Device name, index, or "default"
     buffer_size: int = 2048  # Audio buffer size in frames
+    fixed_volume: bool = False  # Keep output at 100%, ignore volume commands
 
 
 @dataclass
@@ -141,6 +164,7 @@ class SpeakerConfig:
 
     name: str = "QobuzProxy"
     uuid: str = ""
+    device_type: str = DEFAULT_DEVICE_TYPE
     backend_type: str = "dlna"
     max_quality: int = 27
     http_port: int = 0  # 0 = auto-assign
@@ -152,6 +176,14 @@ class SpeakerConfig:
     proxy_port: int = 0  # 0 = auto-assign
     audio_device: str = "default"
     audio_buffer_size: int = 2048
+    audio_fixed_volume: bool = False
+
+    @property
+    def fixed_volume(self) -> bool:
+        """Whether volume commands are ignored for this speaker's backend."""
+        if self.backend_type == "dlna":
+            return self.dlna_fixed_volume
+        return self.backend_type == "local" and self.audio_fixed_volume
 
 
 @dataclass
@@ -221,12 +253,34 @@ def validate_config(config: Config) -> None:
     # Logging
     if config.logging.level.lower() not in VALID_LOG_LEVELS:
         errors.append(
-            f"Invalid log level: {config.logging.level}. "
-            f"Valid values: {sorted(VALID_LOG_LEVELS)}"
+            f"Invalid log level: {config.logging.level}. Valid values: {sorted(VALID_LOG_LEVELS)}"
         )
 
     if errors:
         raise ConfigError("Configuration validation failed:\n  - " + "\n  - ".join(errors))
+
+
+def parse_device_type(value: Any) -> str:
+    """Normalize a device type name (e.g. "Headphones" -> "headphones").
+
+    Raises:
+        ConfigError: If the value is not a known device type.
+    """
+    device_type = str(value).strip().lower() if value is not None else ""
+    if not device_type:
+        return DEFAULT_DEVICE_TYPE
+    if device_type not in DEVICE_TYPES:
+        raise ConfigError(
+            f"Invalid device_type: {value!r}. Valid values: {', '.join(DEVICE_TYPES)}"
+        )
+    return device_type
+
+
+def _parse_bool(value: Any) -> bool:
+    """A YAML or environment boolean ("true", "1", "yes", "on")."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
 def generate_speaker_uuid(speaker_name: str) -> str:
@@ -242,14 +296,19 @@ def slugify_name(name: str) -> str:
 def speaker_config_to_dict(sc: SpeakerConfig) -> dict:
     """Convert a SpeakerConfig to a YAML-serializable dict.
 
-    Auto-assigned fields (uuid, http_port, proxy_port) are omitted so the
-    config file stays clean and ports can be re-assigned on next startup.
+    Ports are omitted so they can be re-assigned on next startup. The Qobuz
+    Connect device UUID is persisted so the same speaker identity survives
+    restarts (including Docker hostname changes).
     """
     d: dict = {
         "name": sc.name,
         "backend": sc.backend_type,
         "max_quality": "auto" if sc.max_quality == AUTO_QUALITY else sc.max_quality,
     }
+    if sc.uuid:
+        d["uuid"] = sc.uuid
+    if sc.device_type != DEFAULT_DEVICE_TYPE:
+        d["device_type"] = sc.device_type
     if sc.backend_type == "dlna":
         d["dlna_ip"] = sc.dlna_ip
         d["dlna_port"] = sc.dlna_port
@@ -259,6 +318,8 @@ def speaker_config_to_dict(sc: SpeakerConfig) -> dict:
     elif sc.backend_type == "local":
         d["audio_device"] = sc.audio_device
         d["audio_buffer_size"] = sc.audio_buffer_size
+        if sc.audio_fixed_volume:
+            d["audio_fixed_volume"] = True
     return d
 
 
@@ -267,6 +328,7 @@ def _single_speaker_from_config(config: Config) -> SpeakerConfig:
     return SpeakerConfig(
         name=config.device.name,
         uuid=config.device.uuid,
+        device_type=config.device.device_type,
         backend_type=config.backend.type,
         max_quality=config.qobuz.max_quality,
         http_port=0,  # auto-assigned by _assign_ports (avoids conflict with web UI port)
@@ -278,6 +340,7 @@ def _single_speaker_from_config(config: Config) -> SpeakerConfig:
         proxy_port=config.backend.dlna.proxy_port,
         audio_device=config.backend.local.device,
         audio_buffer_size=config.backend.local.buffer_size,
+        audio_fixed_volume=config.backend.local.fixed_volume,
     )
 
 
@@ -372,6 +435,7 @@ def _parse_yaml_speakers(raw_speakers: list[dict], config: Config) -> list[Speak
         speaker = SpeakerConfig(
             name=raw.get("name", "QobuzProxy"),
             uuid=raw.get("uuid", ""),
+            device_type=parse_device_type(raw.get("device_type", DEFAULT_DEVICE_TYPE)),
             backend_type=raw.get("backend", "dlna"),
             max_quality=_parse_quality_value(raw.get("max_quality", 27)),
             http_port=int(raw.get("http_port", 0)),
@@ -383,6 +447,7 @@ def _parse_yaml_speakers(raw_speakers: list[dict], config: Config) -> list[Speak
             proxy_port=int(raw.get("proxy_port", 0)),
             audio_device=raw.get("audio_device", "default"),
             audio_buffer_size=int(raw.get("audio_buffer_size", 2048)),
+            audio_fixed_volume=_parse_bool(raw.get("audio_fixed_volume", False)),
         )
         speakers.append(speaker)
     return speakers
@@ -422,6 +487,7 @@ def _parse_env_speakers(config: Config) -> list[SpeakerConfig]:
     count = len(names)
 
     backend_types = _split_env_padded("QOBUZPROXY_BACKEND", count, "dlna")
+    device_types = _split_env_padded("QOBUZPROXY_DEVICE_TYPE", count, DEFAULT_DEVICE_TYPE)
     dlna_ips = _split_env_padded("QOBUZPROXY_DLNA_IP", count, "")
     dlna_ports_raw = _split_env_padded("QOBUZPROXY_DLNA_PORT", count, "1400")
     dlna_fixed_volumes_raw = _split_env_padded("QOBUZPROXY_DLNA_FIXED_VOLUME", count, "false")
@@ -429,12 +495,14 @@ def _parse_env_speakers(config: Config) -> list[SpeakerConfig]:
     proxy_ports_raw = _split_env_padded("QOBUZPROXY_PROXY_PORT", count, "0")
     audio_devices = _split_env_padded("QOBUZPROXY_AUDIO_DEVICE", count, "default")
     audio_buffer_sizes_raw = _split_env_padded("QOBUZPROXY_AUDIO_BUFFER_SIZE", count, "2048")
+    audio_fixed_volumes_raw = _split_env_padded("QOBUZPROXY_AUDIO_FIXED_VOLUME", count, "false")
     qualities_raw = _split_env_padded("QOBUZ_MAX_QUALITY", count, "27")
 
     speakers = []
     for i, name in enumerate(names):
         speaker = SpeakerConfig(
             name=name,
+            device_type=parse_device_type(device_types[i]),
             backend_type=backend_types[i],
             max_quality=_parse_quality_value(qualities_raw[i]),
             http_port=int(http_ports_raw[i]),
@@ -445,6 +513,7 @@ def _parse_env_speakers(config: Config) -> list[SpeakerConfig]:
             proxy_port=int(proxy_ports_raw[i]),
             audio_device=audio_devices[i],
             audio_buffer_size=int(audio_buffer_sizes_raw[i]),
+            audio_fixed_volume=_parse_bool(audio_fixed_volumes_raw[i]),
         )
         speakers.append(speaker)
 
@@ -527,6 +596,12 @@ def load_env_config() -> dict:
     for env_var, path in ENV_MAPPINGS.items():
         value: Any = os.environ.get(env_var)
         if value is not None:
+            # Multi-speaker device types are split and validated by
+            # _parse_env_speakers(), rather than treated as one flat value.
+            if env_var == "QOBUZPROXY_DEVICE_TYPE" and "," in os.environ.get(
+                "QOBUZPROXY_DEVICE_NAME", ""
+            ):
+                continue
             # Handle max_quality specially to support "auto"
             if env_var == "QOBUZ_MAX_QUALITY":
                 if value.lower() == "auto":
@@ -550,7 +625,7 @@ def load_env_config() -> dict:
                     logger.warning(f"Invalid integer for {env_var}: {value}")
                     continue
             # Convert boolean values
-            elif env_var == "QOBUZPROXY_DLNA_FIXED_VOLUME":
+            elif env_var in ("QOBUZPROXY_DLNA_FIXED_VOLUME", "QOBUZPROXY_AUDIO_FIXED_VOLUME"):
                 value = value.lower() in ("true", "1", "yes", "on")
 
             # Set nested value
@@ -611,6 +686,8 @@ def dict_to_config(d: dict) -> Config:
         config.device.name = dev.get("name", config.device.name)
         if dev.get("uuid"):
             config.device.uuid = dev["uuid"]
+        if "device_type" in dev:
+            config.device.device_type = parse_device_type(dev["device_type"])
 
     # Backend
     if "backend" in d:
@@ -632,6 +709,9 @@ def dict_to_config(d: dict) -> Config:
             config.backend.local.device = local.get("device", config.backend.local.device)
             config.backend.local.buffer_size = local.get(
                 "buffer_size", config.backend.local.buffer_size
+            )
+            config.backend.local.fixed_volume = _parse_bool(
+                local.get("fixed_volume", config.backend.local.fixed_volume)
             )
 
     # Server

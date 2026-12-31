@@ -8,29 +8,30 @@ QobuzProxy is a headless Qobuz music player that appears as a Qobuz Connect devi
 
 ## Commands
 
+This project uses **[uv](https://docs.astral.sh/uv/)** to manage the local environment (`.venv` + `uv.lock`). Do not use `pip`/`venv` directly.
+
 ```bash
 # Setup
-python3 -m venv venv && source venv/bin/activate
-pip install -e ".[dev]"
-pip install -e ".[dev,local]"              # Include local audio backend (sounddevice, numpy, soundfile)
+uv sync                                     # Create .venv, install runtime deps + dev group (default), write uv.lock
+uv sync --all-extras                        # Also install the local audio backend extra (sounddevice, numpy, soundfile)
 
-# Run
-python3 -m qobuz_proxy
-qobuz-proxy --config config.yaml           # Then visit http://localhost:8689 to log in
-qobuz-proxy --discover                    # Find DLNA renderers
+# Run (uv run executes inside .venv — no manual activation needed)
+uv run python -m qobuz_proxy
+uv run qobuz-proxy --config config.yaml    # Then visit http://localhost:8689 to log in
+uv run qobuz-proxy --discover              # Find DLNA renderers
 
 # Test
-pytest                                     # All tests
-pytest tests/connect/test_protocol.py      # Single file
-pytest tests/connect/test_protocol.py::TestProtocol::test_method  # Single test
+uv run pytest                              # All tests
+uv run pytest tests/connect/test_protocol.py      # Single file
+uv run pytest tests/connect/test_protocol.py::TestProtocol::test_method  # Single test
 
 # Code quality
-black qobuz_proxy/ tests/                 # Format (100 char line length)
-ruff check qobuz_proxy/ tests/            # Lint
-mypy qobuz_proxy/                         # Type check (strict)
+uv run ruff format qobuz_proxy/ tests/     # Format (100 char line length)
+uv run ruff check qobuz_proxy/ tests/      # Lint
+uv run mypy qobuz_proxy/                    # Type check (strict)
 ```
 
-**Always use `python3`**, never bare `python`.
+Run Python via `uv run` (or `uv run python`), never bare `python`/`python3` and never `pip install`. Add/remove dependencies with `uv add` / `uv remove` so `pyproject.toml` and `uv.lock` stay in sync.
 
 ## Protocol Buffer Compilation
 
@@ -81,7 +82,7 @@ Key env vars: `QOBUZ_AUTH_TOKEN`, `QOBUZ_USER_ID`, `QOBUZ_MAX_QUALITY`, `QOBUZPR
 
 ## Code Style
 
-- **Black** with 100 char line length, **Ruff** for linting, **mypy** strict
+- **Ruff** for both formatting (`ruff format`) and linting, 100 char line length, **mypy** strict
 - Type hints required on all public functions, Google-style docstrings only for non-obvious APIs
 - All I/O is async. No blocking calls in main event loop
 - Never log passwords or auth tokens
@@ -126,6 +127,28 @@ The protocol uses `Position { timestamp: fixed64, value: uint32 }`. The app inte
 1. **Position always 0**: DLNA device may not support `GetPositionInfo` for the current source
 2. **State not updating**: `_playback_monitor_loop` only polls when `_state == PlaybackState.PLAYING`
 3. **Protocol encoding**: Log values passed to `encode_state_update()` — binary issues are invisible otherwise
+
+### Reproducing issues before fixing
+
+Reproduce a reported bug live before you change code. Then confirm the fix with the same reproduction. Many reports have no logs, and the plausible cause is often the wrong one. For example, #33 looked like a PAUSED SET_STATE, but the cause was a heartbeat race. After the live repro, add a unit test that fails without the fix.
+
+**Setup on a Mac (Claude can drive the macOS Qobuz app):**
+
+- **Proxy**: run it on the host with a scratch config at `logging.level: debug`. Keep a stable speaker `name`/`uuid` so the app keeps its device entry across restarts. Grep the log for `SET_STATE received`: the full decoded message is logged there.
+- **mDNS**: the macOS app does not see the host proxy's python-zeroconf announcement. Announce it again with `dns-sd -R <name> _qobuz-connect._tcp local <http_port> path=/streamcore type=SPEAKER sdk_version=py-1.0.0 "Name=<name>" device_uuid=<uuid>`.
+- **Real renderer (upmpdcli + mpd)**: use `alpine:3.22` (upmpdcli 1.9.x, the version most users run) and `apk add upmpdcli mpd mpc`, with mpd on a `null` audio output (Debian has no upmpdcli). Run it with `-p 49152:49152` in OrbStack. Find the description URL with an SSDP M-SEARCH from inside the container. Check what the renderer really does with `docker exec <c> mpc status`. OrbStack sometimes drops host→container routes for a few seconds; a burst of "No route to host" SOAP errors is that, not the proxy.
+- **Fake renderer**: `contrib/fake_renderer.py --on-fetch-error stop|stay-playing|transitioning` fetches the stream on Play and copies a renderer's reaction to a failed fetch. KEF-like renderers stay in PLAYING/TRANSITIONING with no audio.
+- **Other controllers**: to simulate one (Lyrion, BubbleUPnP), send SOAP `Stop` / `SetAVTransportURI` / `Play` straight to the renderer's AVTransport control URL. For fault injection (CDN failures, slow loads, no gapless), add temporary env-gated hooks and delete them before you commit. Run `grep -rn REPRO`.
+- **Device selection**: the picker also lists the user's real speakers, and its rows move when a device appears or disappears. Before you press play, screenshot the picker, and then confirm the proxy log shows `Received connection` or `Renderer set active: True`. The app can still be pointed at a real speaker from an earlier session. If the test device is missing, change the test speaker's name and UUID (the app caches its list per UUID) or ask the user to relaunch the app.
+- **Driving the app**: take screenshots with `screencapture -R<window bounds>`, and click with a small Swift `CGEvent` binary (cliclick isn't installed). In the output picker the first click often only hovers, so click twice. After a proxy restart the app falls back to local output and may start playing on the Mac's speakers. Pause before you stop the proxy.
+
+**Timing and renderer behavior learned from live repros:**
+
+- **Heartbeat race**: `StateReporter` sends a report every 5 s and pauses while LOADING. The server answers a report with a SET_STATE, often one that carries only `nextQueueItem`. If that answer crosses an app command, it lands in the middle of the command. To hit that window on purpose, click about 0.6 s before a predicted heartbeat (the app→server→proxy path took about 0.6 s here).
+- **Poll interval**: the DLNA backend polls transport state every 2 s. The player's monitor loop also reads the position every 0.5 s while PLAYING.
+- **Position after Stop**: renderers report `RelTime 0:00:00` right after a Stop. Don't treat the latest position as the stop position.
+- **upmpdcli versions differ**: 1.9.x clears `CurrentURI` on Stop and 1.8.x keeps it (#35 reproduced only on 1.9). Match the reporter's renderer version before you conclude that a bug does not reproduce.
+- **upmpdcli on a failed fetch**: it goes STOPPED, or mpd moves to the armed gapless next track. So upmpdcli hides failures that stall other renderers.
 
 ### Known Issues
 

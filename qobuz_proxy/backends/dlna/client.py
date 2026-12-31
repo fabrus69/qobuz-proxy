@@ -28,6 +28,11 @@ UPNP_CONNECTION_MANAGER = "urn:schemas-upnp-org:service:ConnectionManager:1"
 # Retry configuration
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 2.0
+# UPnP errors a retry cannot fix: 401 Invalid Action, 602 Invalid Args, and
+# AVTransport 710 Seek Mode Not Supported, 711 Illegal Seek Target and 712 Play
+# Mode Not Supported. Retrying a 710 delayed every track start by about five
+# seconds (GitHub #44).
+NO_RETRY_ERROR_CODES = frozenset({401, 602, 710, 711, 712})
 REQUEST_TIMEOUT_SECONDS = 10.0
 
 
@@ -65,6 +70,10 @@ class DLNAClientError(Exception):
     """DLNA client error."""
 
     pass
+
+
+class DLNAUnsupportedDeviceError(DLNAClientError):
+    """The device answered but cannot act as a renderer (no AVTransport)."""
 
 
 class DLNAClient:
@@ -107,24 +116,56 @@ class DLNAClient:
         Raises:
             DLNAClientError: If connection fails
         """
-        # force_close=True opens a fresh TCP connection for every request and
-        # closes it after the response. DLNA renderers (gmediarender in
-        # particular) tend to drop idle keep-alive sockets on their own, which
-        # surfaces as `[Errno None] Can not write request body` when aiohttp
-        # picks the half-closed socket out of its pool.
+        self._session = self._build_session()
+
+        try:
+            # Try to fetch device description
+            self.device_info = await self._fetch_device_description()
+            if not self.device_info.av_transport_url:
+                raise DLNAUnsupportedDeviceError(
+                    f"Device at {self.ip}:{self.port} does not support AVTransport"
+                )
+        except BaseException:
+            session, self._session = self._session, None
+            try:
+                await session.close()
+            except Exception:
+                pass
+            raise
+
+        logger.info(f"Connected to DLNA device: {self.device_info.friendly_name}")
+        return self.device_info
+
+    @staticmethod
+    def _build_session() -> aiohttp.ClientSession:
+        """Create the HTTP session used for SOAP requests.
+
+        force_close=True opens a fresh TCP connection for every request and
+        closes it after the response. DLNA renderers (gmediarender in
+        particular) tend to drop idle keep-alive sockets on their own, which
+        surfaces as `[Errno None] Can not write request body` when aiohttp
+        picks the half-closed socket out of its pool.
+        """
         connector = aiohttp.TCPConnector(force_close=True)
-        self._session = aiohttp.ClientSession(
+        return aiohttp.ClientSession(
             timeout=ClientTimeout(total=REQUEST_TIMEOUT_SECONDS),
             connector=connector,
         )
 
-        # Try to fetch device description
-        self.device_info = await self._fetch_device_description()
-        if not self.device_info.av_transport_url:
-            raise DLNAClientError(f"Device at {self.ip}:{self.port} does not support AVTransport")
+    async def reset_session(self) -> None:
+        """Recreate the HTTP session after a connection-level failure.
 
-        logger.info(f"Connected to DLNA device: {self.device_info.friendly_name}")
-        return self.device_info
+        When a renderer wedges or drops its control socket, the existing
+        session can keep handing out dead connections. Closing and rebuilding
+        it lets subsequent SOAP calls recover without restarting the addon.
+        """
+        logger.debug("Resetting DLNA HTTP session")
+        if self._session:
+            try:
+                await self._session.close()
+            except Exception:
+                pass
+        self._session = self._build_session()
 
     async def disconnect(self) -> None:
         """Disconnect and clean up."""
@@ -280,6 +321,9 @@ class DLNAClient:
             time_str = self._parse_xml_value(response, "RelTime")
             if time_str:
                 ms = self._time_string_to_ms(time_str)
+                if ms is None:
+                    logger.debug(f"GetPositionInfo: unparseable RelTime {time_str!r}")
+                    return None
                 logger.debug(f"GetPositionInfo: RelTime={time_str} -> {ms}ms")
                 return ms
             else:
@@ -347,7 +391,8 @@ class DLNAClient:
         Get current media info including CurrentURI.
 
         Returns:
-            CurrentURI string, or None if unavailable
+            CurrentURI string ("" when the renderer has nothing loaded), or
+            None if the request failed
         """
         if not self.device_info:
             return None
@@ -360,7 +405,7 @@ class DLNAClient:
         )
 
         if response:
-            return self._parse_xml_value_exact(response, "CurrentURI")
+            return self._parse_xml_value_exact(response, "CurrentURI") or ""
         return None
 
     # =========================================================================
@@ -470,13 +515,47 @@ class DLNAClient:
             is not None
         )
 
-    async def add_uri_to_queue(self, url: str, metadata: str = "") -> bool:
+    async def add_uri_to_queue(self, url: str, metadata: str = "") -> Optional[int]:
         """
         Add a URI to the device playback queue.
 
         Args:
             url: Audio URL to enqueue
             metadata: DIDL-Lite metadata XML
+
+        Returns:
+            1-based queue position of the enqueued track, or None on failure
+        """
+        if not self.device_info:
+            return None
+
+        response = await self._soap_action(
+            self.device_info.av_transport_url,
+            UPNP_AV_TRANSPORT,
+            "AddURIToQueue",
+            {
+                "InstanceID": "0",
+                "EnqueuedURI": url,
+                "EnqueuedURIMetaData": metadata,
+                "DesiredFirstTrackNumberEnqueued": "0",
+                "EnqueueAsNext": "1",
+            },
+        )
+        if response is None:
+            return None
+
+        track_nr = self._parse_xml_value(response, "FirstTrackNumberEnqueued")
+        try:
+            return int(track_nr) if track_nr else None
+        except ValueError:
+            return None
+
+    async def remove_track_from_queue(self, track_nr: int) -> bool:
+        """
+        Remove a track from the device playback queue.
+
+        Args:
+            track_nr: 1-based queue position to remove
 
         Returns:
             True if successful
@@ -488,13 +567,11 @@ class DLNAClient:
             await self._soap_action(
                 self.device_info.av_transport_url,
                 UPNP_AV_TRANSPORT,
-                "AddURIToQueue",
+                "RemoveTrackFromQueue",
                 {
                     "InstanceID": "0",
-                    "EnqueuedURI": url,
-                    "EnqueuedURIMetaData": metadata,
-                    "DesiredFirstTrackNumberEnqueued": "0",
-                    "EnqueueAsNext": "1",
+                    "ObjectID": f"Q:0/{track_nr}",
+                    "UpdateID": "0",
                 },
             )
             is not None
@@ -566,7 +643,9 @@ class DLNAClient:
         if response:
             sink = self._parse_xml_value(response, "Sink")
             if sink:
-                logger.debug(f"GetProtocolInfo Sink: {sink[:200]}...")
+                # Log the full Sink (not truncated): capability-detection bugs
+                # are impossible to diagnose without the exact advertised types.
+                logger.debug(f"GetProtocolInfo Sink ({len(sink)} chars): {sink}")
                 return sink
         return None
 
@@ -772,8 +851,8 @@ class DLNAClient:
                             logger.warning(
                                 f"UPnP error: code={error_code_str}, description={error_desc}"
                             )
-                        # Don't retry permanent failures
-                        if last_error_code in (401, 602):
+                        # Don't retry errors that a retry cannot fix
+                        if last_error_code in NO_RETRY_ERROR_CODES:
                             return SoapResult(
                                 success=False,
                                 error_code=last_error_code,
@@ -782,8 +861,16 @@ class DLNAClient:
                         last_error = f"HTTP {response.status}"
 
             except Exception as e:
-                logger.warning(f"SOAP {action} error (attempt {attempt + 1}): {e}")
-                last_error = str(e)
+                # aiohttp connection/timeout errors often stringify to an empty
+                # string, so include the exception type to keep the log useful.
+                detail = f"{type(e).__name__}: {e}".rstrip(": ")
+                logger.warning(f"SOAP {action} error (attempt {attempt + 1}): {detail}")
+                last_error = detail
+                # A connection/timeout failure can leave the force_close session
+                # holding a half-dead socket. Recreate it so the remaining
+                # retries run against a fresh connection.
+                if isinstance(e, (aiohttp.ClientConnectionError, asyncio.TimeoutError, OSError)):
+                    await self.reset_session()
 
             if attempt < retries - 1:
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -863,8 +950,13 @@ class DLNAClient:
         secs = seconds % 60
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
-    def _time_string_to_ms(self, time_str: str) -> int:
-        """Convert HH:MM:SS to milliseconds."""
+    def _time_string_to_ms(self, time_str: str) -> Optional[int]:
+        """Convert HH:MM:SS to milliseconds; None if unparseable.
+
+        Many renderers report RelTime as "NOT_IMPLEMENTED" — some always, some
+        transiently during transitions. That must surface as "unknown", not as
+        position 0, or it stomps the last known position every poll.
+        """
         try:
             parts = time_str.split(":")
             if len(parts) == 3:
@@ -873,4 +965,4 @@ class DLNAClient:
                 return int(total * 1000)
         except (ValueError, IndexError):
             pass
-        return 0
+        return None

@@ -20,6 +20,7 @@ QobuzProxy solves this by acting as a virtual Qobuz Connect device on your netwo
 - Streams audio to DLNA renderers (Sonos, Denon HEOS, etc.)
 - Local audio playback via PortAudio (play directly through your machine's speakers/DAC)
 - **Web UI for speaker management** — discover, add, edit, and remove speakers from your browser
+- **Device icons** — choose how each speaker looks in the Qobuz app (speaker, soundbar, headphones, TV, ...)
 - Auto-detects device capabilities to select optimal audio quality
 - Zero-config startup — boot with no config file, set everything up from the web UI
 - Runs on Raspberry Pi, Docker, or any Linux/macOS system
@@ -49,6 +50,8 @@ docker run -d --network host \
 ```
 
 Note: The `--device /dev/snd` flag gives the container access to the host's audio devices (Linux only). Qobuz credentials should be in your `data/config.yaml`.
+
+If you set the volume on your DAC or amplifier, tick "Fixed volume" for the speaker in the web UI (or set `audio_fixed_volume: true` for it in `config.yaml`). `QOBUZPROXY_AUDIO_FIXED_VOLUME=true` works too, but only while the speaker is configured through environment variables: once `config.yaml` has a `speakers:` list, which the web UI creates, the env var is ignored. The output then stays at 100% with no digital attenuation, and the Qobuz app shows no volume control.
 
 ## Installation
 
@@ -137,6 +140,39 @@ speakers:
 
 Ports are auto-assigned unless explicitly set via `http_port` and `proxy_port`. See `config.yaml.example` for all available options.
 
+### Device Icons
+
+Each speaker can tell the Qobuz app what kind of device it is. The app uses this to pick the icon it shows in its device list. By default every speaker is a `speaker`.
+
+| `device_type` | Shown as | Protocol value |
+|---|---|---|
+| `speaker` (default) | Speaker | 1 |
+| `streamer` | Streamer | 2 |
+| `tv` | TV | 3 |
+| `soundbar` | Soundbar | 4 |
+| `computer` | Computer | 5 |
+| `mobile` | Mobile | 6 |
+| `cast` | Cast | 7 |
+| `headphones` | Headphones | 8 |
+| `tablet` | Tablet | 9 |
+
+You can set it in three ways:
+
+- **Web UI:** pick a **Device type** when you add or edit a speaker.
+- **`config.yaml`:** add `device_type` to a speaker:
+  ```yaml
+  speakers:
+    - name: "Headphones"
+      backend: local
+      device_type: headphones
+  ```
+  For a single speaker without a `speakers` list, use `device.device_type`.
+- **Environment variable:** `QOBUZPROXY_DEVICE_TYPE=headphones`. With several speakers, give one value per speaker, separated by commas, in the same order as `QOBUZPROXY_DEVICE_NAME`.
+
+An unknown value stops QobuzProxy with an error that lists the valid values.
+
+The device type is sent everywhere the Qobuz app learns about a device: in the mDNS announcement, in the `/streamcore/get-display-info` response and in the Qobuz Connect session (`DeviceInfo.type`).
+
 ### Network Requirements
 
 **Important**: QobuzProxy requires `network_mode: host` (Docker) or direct host access for mDNS discovery to work. This allows the Qobuz app to find the device on your local network.
@@ -144,6 +180,10 @@ Ports are auto-assigned unless explicitly set via `http_port` and `proxy_port`. 
 If you cannot use host networking, consider:
 - Using a macvlan network with a dedicated IP on your LAN
 - Running QobuzProxy directly on the host (not in Docker)
+
+QobuzProxy registers discovery on the interface whose IPv4 address it advertises.
+It does not join multicast groups on every Docker bridge, so hosts with many
+containers do not need a higher multicast membership limit for Qobuz discovery.
 
 ### Configuration
 
@@ -173,9 +213,15 @@ The container includes a health check that verifies the HTTP server is respondin
 docker inspect --format='{{.State.Health.Status}}' qobuz-proxy
 ```
 
+## Contributing
+
+Bug reports and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first: keep each PR to a single change, leave version bumps to the maintainer, and say how you tested on real hardware.
+
 ## Acknowledgments
 
 This project is based on the Qobuz Connect reverse-engineering work done by [Tobias Guyer](https://github.com/tobiasguyer) in [StreamCore32](https://github.com/tobiasguyer/StreamCore32). Thanks to his efforts in figuring out the Qobuz Connect protocol, this project was possible.
+
+The device icons feature uses the `DeviceType` values from StreamCore32, was inspired by [qonductor](https://github.com/nickblt/qonductor) by [@nickblt](https://github.com/nickblt), and uses the device type names of the Qobuz web player as documented by [qobuz-connect](https://github.com/ciaens/qobuz-connect) by [@ciaens](https://github.com/ciaens).
 
 ## Disclaimer
 

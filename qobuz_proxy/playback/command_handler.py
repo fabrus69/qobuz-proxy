@@ -4,10 +4,11 @@ Playback command handler for WebSocket integration.
 Processes playback commands from the Qobuz app via WsManager.
 """
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from ..backends.types import PlaybackState
+from .queue import QueueVersion
 
 if TYPE_CHECKING:
     from .player import QobuzPlayer
@@ -26,12 +27,16 @@ MSG_TYPE_SET_LOOP_MODE = 45  # SrvrRndrSetLoopMode
 MSG_TYPE_SET_SHUFFLE_MODE = 46  # SrvrRndrSetShuffleMode
 MSG_TYPE_SET_AUTOPLAY_MODE = 47  # SrvrRndrSetAutoplayMode
 
-# After a WebSocket reconnect, the Qobuz server replays its last-known session
-# snapshot via SET_STATE — typically PAUSED with a position from before the drop.
-# If the renderer is actually still playing further along the same track, treat
-# that as a stale replay and ignore the pause/seek. Threshold is the minimum
-# gap (renderer ahead of server) at which we suppress.
-_STALE_SNAPSHOT_THRESHOLD_MS = 5000
+# The app sends nextQueueItem with all-ones ids to signal "no next track"
+# (e.g. on the last track of an album when the next album lives in a different
+# queue context). trackId is a fixed32, queueItemId a uint64 on the wire.
+SENTINEL_TRACK_ID = 0xFFFFFFFF
+SENTINEL_QUEUE_ITEM_ID = 0xFFFFFFFFFFFFFFFF
+
+
+def _is_sentinel(item: Any) -> bool:
+    """True for the all-ones "no item" placeholder (empty queue / no next track)."""
+    return bool(item.trackId == SENTINEL_TRACK_ID or item.queueItemId == SENTINEL_QUEUE_ITEM_ID)
 
 
 class PlaybackCommandHandler:
@@ -46,6 +51,7 @@ class PlaybackCommandHandler:
         player: "QobuzPlayer",
         queue: Optional["QobuzQueue"] = None,
         on_quality_change: Optional[QualityChangeCallback] = None,
+        speaker_name: str = "renderer",
     ):
         """
         Initialize command handler.
@@ -54,16 +60,49 @@ class PlaybackCommandHandler:
             player: QobuzPlayer instance
             queue: Optional QobuzQueue (defaults to player.queue)
             on_quality_change: Optional callback for quality change events
+            speaker_name: Speaker identity for diagnostic logs.
         """
         self.player = player
         self.queue = queue or player.queue
         self._on_quality_change = on_quality_change
+        self._speaker_name = speaker_name
 
         # Store next track info for auto-advance (from SET_STATE nextQueueItem)
         self._next_track_info: Optional[dict] = None
 
         # Callback when next track info changes (for gapless re-arming)
         self._on_next_track_changed: Optional[Callable[[], Awaitable[None]]] = None
+
+        self._active = False
+        self._generation = 0
+        self._deactivation_generation: Optional[int] = None
+
+    def note_connected(self) -> None:
+        """Wait for explicit server activation on each new connection."""
+        self.note_disconnected()
+
+    def note_disconnected(self) -> None:
+        """Invalidate commands from the old connection without stopping current audio."""
+        self._active = False
+        self._generation += 1
+        self.player.invalidate_pending_commands()
+
+    def _note_active(self, active: bool) -> None:
+        if active != self._active:
+            self._active = active
+            self._generation += 1
+            self.player.invalidate_pending_commands()
+        if active:
+            self._deactivation_generation = None
+        else:
+            self._deactivation_generation = self._generation
+            self._next_track_info = None
+
+    def dispatch_message(self, msg_type: int, message: Any) -> asyncio.Task[None]:
+        """Record ownership in wire order before scheduling asynchronous backend work."""
+        if msg_type == MSG_TYPE_SET_ACTIVE and message.HasField("srvrRndrSetActive"):
+            self._note_active(message.srvrRndrSetActive.active)
+        return asyncio.create_task(self.handle_message(msg_type, message, self._generation))
 
     def get_message_types(self) -> list[int]:
         """Get list of message types this handler processes."""
@@ -76,8 +115,23 @@ class PlaybackCommandHandler:
             MSG_TYPE_SET_AUTOPLAY_MODE,
         ]
 
-    async def handle_message(self, msg_type: int, message: Any) -> None:
+    async def handle_message(
+        self, msg_type: int, message: Any, generation: Optional[int] = None
+    ) -> None:
         """Handle a playback command message."""
+        if generation is not None and generation != self._generation:
+            # A received deactivation still needs to stop audio if the socket
+            # closes before its task runs. Only a later activation can revoke
+            # that stop; stale playback commands always remain invalid.
+            pending_stop = (
+                msg_type == MSG_TYPE_SET_ACTIVE
+                and message.HasField("srvrRndrSetActive")
+                and not message.srvrRndrSetActive.active
+                and not self._active
+                and generation == self._deactivation_generation
+            )
+            if not pending_stop:
+                return
         try:
             if msg_type == MSG_TYPE_SET_STATE:
                 await self._handle_set_state(message)
@@ -117,32 +171,69 @@ class PlaybackCommandHandler:
         state = message.srvrRndrSetState
         logger.debug(f"SET_STATE received: {state}")
 
+        if not self._active:
+            logger.debug("[%s] Ignoring SET_STATE: renderer is not active", self._speaker_name)
+            return
+        await self._apply_set_state(state, self._generation)
+
+    async def _apply_set_state(self, state: Any, generation: int) -> None:
+        """Apply a decoded SrvrRndrSetState while this renderer still owns playback."""
+        # Renderer-only connections do not receive controller queue snapshots.
+        # Their reports must echo the version supplied in SET_STATE; otherwise
+        # the server may ignore a newly reported current item as stale.
+        if state.HasField("queueVersion"):
+            await self.queue.set_version(
+                QueueVersion(major=state.queueVersion.major, minor=state.queueVersion.minor)
+            )
+            if not self._active or generation != self._generation:
+                return
         # Extract current queue item info
         current_item = None
         current_queue_item_id = None
         current_track_id = None
-        if state.HasField("currentQueueItem"):
+        current_context_uuid = None
+        if state.HasField("currentQueueItem") and not _is_sentinel(state.currentQueueItem):
             current_item = state.currentQueueItem
             current_queue_item_id = current_item.queueItemId
             current_track_id = current_item.trackId
+            current_context_uuid = current_item.contextUuid if current_item.contextUuid else None
             logger.debug(
                 f"Current queue item: queueItemId={current_queue_item_id}, trackId={current_track_id}"
             )
 
         # Extract and store next queue item for auto-advance
         next_track_changed = False
-        if state.HasField("nextQueueItem"):
-            next_item = state.nextQueueItem
-            new_next_info = {
-                "queueItemId": next_item.queueItemId,
-                "trackId": str(next_item.trackId),
-                "contextUuid": next_item.contextUuid if next_item.contextUuid else None,
-            }
-            # Detect change by queueItemId (handles same track at different positions)
+        next_item = state.nextQueueItem if state.HasField("nextQueueItem") else None
+        if next_item is not None and _is_sentinel(next_item):
+            # "No next track" sentinel — treat like an absent nextQueueItem,
+            # otherwise auto-advance tries to load track 4294967295 and fails.
+            logger.debug("Next track sentinel received (no next track)")
+            next_item = None
+        if next_item is not None:
             old_queue_item_id = (
                 self._next_track_info.get("queueItemId") if self._next_track_info else None
             )
-            if new_next_info["queueItemId"] != old_queue_item_id:
+            old_context_uuid = (
+                self._next_track_info.get("contextUuid") if self._next_track_info else None
+            )
+            new_context_uuid = next_item.contextUuid if next_item.contextUuid else None
+            # Preserve a previously-known context if the server resends the same
+            # next item without the optional contextUuid, so we don't lose it for
+            # the next play (mirrors the current-track behaviour).
+            if new_context_uuid is None and next_item.queueItemId == old_queue_item_id:
+                new_context_uuid = old_context_uuid
+            new_next_info = {
+                "queueItemId": next_item.queueItemId,
+                "trackId": str(next_item.trackId),
+                "contextUuid": new_context_uuid,
+            }
+            # Detect change by queueItemId (handles same track at different
+            # positions) or by a changed/late-arriving context UUID, which the
+            # gapless arm must pick up so the next play reports the right context.
+            if (
+                new_next_info["queueItemId"] != old_queue_item_id
+                or new_next_info["contextUuid"] != old_context_uuid
+            ):
                 next_track_changed = True
             self._next_track_info = new_next_info
             logger.debug(
@@ -154,94 +245,53 @@ class PlaybackCommandHandler:
             next_track_changed = True
             logger.debug("Next track cleared (nextQueueItem not present in SET_STATE)")
 
-        # Check if the app is telling us to play a different track than what we're playing
-        player_track = self.player.current_track
-        player_track_id = player_track.track_id if player_track else None
+        # Keep the queue's current index in sync with the item the app shows.
+        # Without this, queue-based fallbacks (auto-advance at track end,
+        # get_current_track) act on a stale index — e.g. restarting the same
+        # track instead of advancing.
+        if current_queue_item_id is not None:
+            await self.queue.set_current_by_item_id(current_queue_item_id)
 
-        if current_item and str(current_track_id) != player_track_id:
-            # App wants us to play a different track - load it
-            logger.info(f"Loading new track: {current_track_id}")
-            await self.player.load_track(
-                queue_item_id=current_queue_item_id,
-                track_id=str(current_track_id),
-            )
+        # Queue synchronization can yield. A deactivation/disconnect must win
+        # before this command can register a new player command generation.
+        if not self._active or generation != self._generation:
+            return
 
-        # Detect stale session-restore snapshot from server (e.g. right after a
-        # WebSocket reconnect): server says PAUSED at an old position, but the
-        # renderer is still playing the same track further along. Honouring it
-        # would yank playback backwards and pause for no user-visible reason.
-        stale_snapshot = self._is_stale_pause_snapshot(
-            state=state,
-            current_track_id=current_track_id,
-            player_track_id=player_track_id,
+        # Apply the desired remote state as a single atomic unit. A SET_STATE is
+        # a multi-step intent (load this track, seek here, then play/pause/stop)
+        # and each SET_STATE message runs in its own task, so applying the steps
+        # via separate locked player calls could interleave and leave playback on
+        # a stale track. apply_remote_state() applies the whole sequence under one
+        # lock acquisition + generation check (newest SET_STATE wins as a unit),
+        # and also handles the stale session-restore snapshot detection.
+        playing_state = state.playingState if state.HasField("playingState") else None
+        position_ms = state.currentPosition if state.HasField("currentPosition") else None
+        if (
+            playing_state == 2
+            and state.HasField("currentQueueItem")
+            and _is_sentinel(state.currentQueueItem)
+        ):
+            # Play on an empty queue: there is nothing to play. Without a track
+            # the player would resume whatever the renderer last had loaded.
+            logger.debug("Ignoring PLAYING SET_STATE for an empty queue")
+            playing_state = None
+            position_ms = None
+        await self.player.apply_remote_state(
+            track_id=str(current_track_id) if current_item else None,
+            queue_item_id=current_queue_item_id,
+            position_ms=position_ms,
+            playing_state=playing_state,
+            context_uuid=current_context_uuid,
         )
-
-        # Extract position
-        position_ms = 0
-        if state.HasField("currentPosition"):
-            position_ms = state.currentPosition
-            logger.debug(f"Position: {position_ms}ms")
-            if not stale_snapshot:
-                await self.player.seek(position_ms=position_ms)
-
-        # Handle playing state - apply AFTER track is loaded
-        if state.HasField("playingState") and not stale_snapshot:
-            proto_state = state.playingState
-            logger.debug(f"Playing state: {proto_state}")
-
-            # Proto: 1=STOPPED, 2=PLAYING, 3=PAUSED
-            if proto_state == 2:  # PLAYING
-                await self.player.play(position_ms=position_ms)
-            elif proto_state == 3:  # PAUSED
-                await self.player.pause()
-            elif proto_state == 1:  # STOPPED
-                await self.player.stop_playback()
 
         # Notify gapless system about next track change (after state handling)
-        if next_track_changed and self._on_next_track_changed:
+        if (
+            self._active
+            and generation == self._generation
+            and next_track_changed
+            and self._on_next_track_changed
+        ):
             await self._on_next_track_changed()
-
-    def _is_stale_pause_snapshot(
-        self,
-        state: Any,
-        current_track_id: Optional[int],
-        player_track_id: Optional[str],
-    ) -> bool:
-        """Decide whether an inbound SET_STATE is a stale session-restore replay.
-
-        Returns True when ALL of:
-          - server says PAUSED
-          - renderer is still PLAYING
-          - it's the same track the renderer is on
-          - server's currentPosition is more than _STALE_SNAPSHOT_THRESHOLD_MS
-            behind the renderer's actual position
-        """
-        if not state.HasField("playingState") or state.playingState != 3:
-            return False
-        if self.player.state != PlaybackState.PLAYING:
-            return False
-        if not state.HasField("currentPosition"):
-            return False
-        # If the server is pointing us at a different track, it's a real
-        # command (track change), not a stale replay.
-        if current_track_id is not None and str(current_track_id) != player_track_id:
-            return False
-
-        actual_pos = self.player.current_position_ms
-        server_pos = state.currentPosition
-        gap_ms = actual_pos - server_pos
-        if gap_ms <= _STALE_SNAPSHOT_THRESHOLD_MS:
-            return False
-
-        logger.info(
-            "Ignoring stale SET_STATE: server says PAUSED at %dms, renderer is "
-            "PLAYING at %dms (%.1fs ahead) on same track — likely a session-"
-            "restore replay after WebSocket reconnect; keeping playback.",
-            server_pos,
-            actual_pos,
-            gap_ms / 1000.0,
-        )
-        return True
 
     def get_next_track_info(self) -> Optional[dict]:
         """Get the stored next track info for auto-advance."""
@@ -266,7 +316,7 @@ class PlaybackCommandHandler:
             return
 
         active = message.srvrRndrSetActive.active
-        logger.info(f"Renderer set active: {active}")
+        self._note_active(active)
 
         if active:
             # A controller just attached. The Qobuz cloud does not seem to replay
@@ -274,7 +324,7 @@ class PlaybackCommandHandler:
             # an empty volume bar until we re-emit. Push current volume now.
             await self.player.broadcast_current_volume()
         else:
-            # We're no longer the active renderer - stop playback
+            # Ownership was revoked before this backend stop can yield.
             await self.player.stop_playback()
 
     async def _handle_set_max_audio_quality(self, message: Any) -> None:
